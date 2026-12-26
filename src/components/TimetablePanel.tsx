@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { PERIODS, type PeriodId } from "../constants";
 import type { LineDirection, TransitLine } from "../types";
 import { useStore } from "../store";
-import { buildTimetable, coordinationMembers, formatDeparture, modulo, buildDailyTimetable, dailyStopDepartures, timetableRuns, type ServiceDay } from "../lib/timetable";
+import { buildTimetable, coordinationMembers, formatDeparture, normalizePhase, buildDailyTimetable, dailyStopDepartures, timetableRuns, type ServiceDay } from "../lib/timetable";
 import { formatTakt } from "../lib/geo";
 
 export function TimetablePanel({ line }: { line: TransitLine }) {
@@ -13,9 +13,9 @@ export function TimetablePanel({ line }: { line: TransitLine }) {
   const lines = useStore((s) => s.lines), stops = useStore((s) => s.stops);
   const setOffset = useStore((s) => s.setDepartureOffset);
   const runs = useMemo(() => buildTimetable(lines, period).filter((r) => r.lineId === line.id && r.direction === direction), [lines, line.id, period, direction]);
-  const value = runs.length ? modulo(runs[0].phase, runs[0].headway) : line.departureOffsetMin ?? 0;
+  const value = runs.length ? normalizePhase(runs[0].phase, runs[0].headway) : Math.round(line.departureOffsetMin ?? 0);
   const [draft, setDraft] = useState(String(value));
-  useEffect(() => setDraft(String(Number(value.toFixed(4)))), [value, line.id, period, direction]);
+  useEffect(() => setDraft(String(value)), [value, line.id, period, direction]);
   const stopIds = useMemo(() => [...new Set(timetableRuns([line]).filter((r) => r.direction === direction).flatMap((r) => r.stops))], [line, direction]);
   const selectedStopId = stopIds.includes(stopId) ? stopId : stopIds[0] ?? "";
   const dailyRuns = useMemo(() => open ? buildDailyTimetable(lines, day) : [], [open, lines, day]);
@@ -34,14 +34,16 @@ export function TimetablePanel({ line }: { line: TransitLine }) {
       </select></label>
     </div>
     <label className="field">Przesunięcie odjazdów (min)
-      <input type="number" min={0} max={1440} step={0.5} disabled={readOnly} value={draft} onChange={(e) => setDraft(e.target.value)}
+      <input type="number" min={0} max={1440} step={1} disabled={readOnly} value={draft} onChange={(e) => setDraft(e.target.value)}
         onBlur={() => {
           const number = Number(draft);
-          if (draft.trim() && Math.abs(number - value) < .0001) return;
+          if (draft.trim() && Math.round(number) === value) { setDraft(String(value)); return; }
           if (draft.trim() && Number.isFinite(number) && number >= 0 && number <= 1440) setOffset(line.id, number, period, direction);
-          else setDraft(String(Number(value.toFixed(4))));
+          else setDraft(String(value));
         }} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />
     </label>
+    {line.gtfsSchedule && <p className="muted">{line.gtfsScheduleAdjusted ? "Odjazdy projektu oparte na GTFS." : "Odjazdy z GTFS."}
+      {" "}Edycja przesunięcia lub taktu przełączy linię na rozkład taktowy.</p>}
     <p className="muted">Takt: {formatTakt(line.takt[period])}. Przesunięcie na pierwszym stanowisku wybranego kierunku,
       względem początku tej pory dnia. Zmiana przesuwa cały rozkład, w obu kierunkach i wszystkich porach.
       {members.length > 1 && ` Razem przesuwają się linie: ${members.map((l) => l.number).join(", ")}.`}</p>

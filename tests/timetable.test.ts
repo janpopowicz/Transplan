@@ -4,6 +4,7 @@ import { DEFAULT_TAKT } from "../src/constants";
 import type { TransitLine } from "../src/types";
 import { buildTimetable, cleanCoordination, coordinationEdges, coordinationPlan, findSharedSections, formatDeparture, modulo, shiftDeparture, timetableDepartures } from "../src/lib/timetable";
 import { useStore } from "../src/store";
+import { isNightLine, linesForView } from "../src/lib/serviceView";
 
 function line(id: string, stops: string[], takt = 10): TransitLine {
   return { id, number: id, name: id, mode: "tram", vehicle: "33m", color: "#123456", visible: true,
@@ -31,7 +32,7 @@ function assertRelations(lines: TransitLine[]) {
         return run.phase + run.elapsed[section.starts[i]];
       });
       const fastest = Math.min(first.takt.wd_am!, second.takt.wd_am!);
-      assert.ok(Math.abs(modulo(departures[1] - departures[0], fastest) - fastest / 2) < 1e-7, `${a}–${b} ${section.runs[0].direction}`);
+      assert.ok(Math.abs(modulo(departures[1] - departures[0], fastest) - Math.round(fastest / 2)) < 1e-7, `${a}–${b} ${section.runs[0].direction}`);
     }
   }
   return plan.runs;
@@ -45,22 +46,22 @@ test("7A–7B and 7A–8 coordinate on different corridors in both directions", 
   const b = runs.find((r) => r.lineId === "7B" && r.direction === "outbound")!;
   assert.equal(modulo(b.phase - a.phase, 10), 5);
   const c = runs.find((r) => r.lineId === "8" && r.direction === "outbound")!;
-  assert.equal(modulo(a.phase + a.elapsed[2] - c.phase - c.elapsed[1], 5), 2.5);
+  assert.equal(modulo(a.phase + a.elapsed[2] - c.phase - c.elapsed[1], 5), 2);
 });
 
 test("editing any member rotates the entire linked network, all periods and both directions", () => {
   const routes = [...example(), line("unrelated", ["x", "y"])];
   const before = assertRelations(routes);
   const c = before.find((r) => r.lineId === "8" && r.direction === "inbound")!;
-  const shifted = shiftDeparture(routes, "8", modulo(c.phase, c.headway) + 1.25, "wd_am", "inbound");
+  const shifted = shiftDeparture(routes, "8", modulo(c.phase, c.headway) + 1, "wd_am", "inbound");
   const after = assertRelations(shifted);
   for (const run of before) {
     const next = after.find((r) => r.lineId === run.lineId && r.direction === run.direction)!;
-    assert.ok(Math.abs(modulo(next.phase - run.phase, run.headway) - (run.lineId === "unrelated" ? 0 : 1.25)) < 1e-7);
+    assert.ok(Math.abs(modulo(next.phase - run.phase, run.headway) - (run.lineId === "unrelated" ? 0 : 1)) < 1e-7);
   }
   assert.equal(shifted.at(-1), routes.at(-1));
   const eve = buildTimetable(shifted, "wd_eve"), originalEve = buildTimetable(routes, "wd_eve");
-  for (let i = 0; i < eve.length - 2; i++) assert.ok(Math.abs(modulo(eve[i].phase - originalEve[i].phase, eve[i].headway) - 1.25) < 1e-7);
+  for (let i = 0; i < eve.length - 2; i++) assert.ok(Math.abs(modulo(eve[i].phase - originalEve[i].phase, eve[i].headway) - 1) < 1e-7);
   assert.deepEqual(buildTimetable([...shifted].reverse(), "wd_am").sort((a,b)=>a.lineId.localeCompare(b.lineId)||a.direction.localeCompare(b.direction)),
     [...after].sort((a,b)=>a.lineId.localeCompare(b.lineId)||a.direction.localeCompare(b.direction)));
 });
@@ -95,9 +96,12 @@ test("generated timetable uses the same takt, phase and travel times as routing"
   const route = { ...line("A", ["x", "y"], 7.5), departureOffsetMin: 2.5 };
   const run = buildTimetable([route], "wd_am")[0];
   assert.deepEqual(timetableDepartures(run, "wd_am").map(formatDeparture),
-    ["06:02:30", "06:10", "06:17:30", "06:25", "06:32:30", "06:40", "06:47:30", "06:55"]);
-  assert.equal(formatDeparture(timetableDepartures(run, "wd_am", 1)[0]), "06:05:30");
-  assert.equal(formatDeparture(timetableDepartures(buildTimetable([route], "wd_eve")[0], "wd_eve")[0]), "18:02:30");
+    ["06:03", "06:10", "06:18", "06:25", "06:33", "06:40", "06:48", "06:55"]);
+  const gaps = timetableDepartures(run, "wd_am").slice(1).map((t, i, all) => t - (i ? all[i - 1] : timetableDepartures(run, "wd_am")[0]));
+  assert.deepEqual(gaps, [7, 8, 7, 8, 7, 8, 7]);
+  assert.ok(timetableDepartures(run, "wd_am").every(Number.isInteger));
+  assert.equal(formatDeparture(timetableDepartures(run, "wd_am", 1)[0]), "06:06");
+  assert.equal(formatDeparture(timetableDepartures(buildTimetable([route], "wd_eve")[0], "wd_eve")[0]), "18:33");
 });
 
 test("store can add the second corridor and shift all connected lines without a common three-line section", () => {
@@ -118,4 +122,38 @@ test("pair coordination follows physical direction even when route direction lab
     terminus1Id: c.terminus2Id, terminus2Id: c.terminus1Id,
     segments: c.segments.map((s) => ({ ...s, direction: s.direction === "outbound" ? "inbound" : "outbound" })) };
   assertRelations(routes);
+});
+
+test("editing the service of a GTFS-timetabled line switches it to takt; cosmetic edits and re-imports keep the timetable", () => {
+  const real = { weekday: { outbound: [361, 377, 402] } };
+  const base = { ...line("G", ["x", "y"]), gtfsSchedule: real };
+  useStore.setState({ access: "local", lines: [base, line("H", ["x", "y"])] });
+  useStore.getState().updateLine("G", { name: "Renamed", color: "#654321" });
+  assert.equal(useStore.getState().lines[0].gtfsSchedule, real, "name and colour keep the real timetable");
+  useStore.getState().setTakt("G", "wd_am", 5);
+  const edited = useStore.getState().lines[0];
+  assert.equal(edited.gtfsSchedule, undefined); assert.equal(edited.takt.wd_am, 5);
+  useStore.setState({ lines: [{ ...base, gtfsSchedule: { weekday: { outbound: [400] } } }] });
+  assert.ok(useStore.getState().lines[0].gtfsSchedule, "a freshly loaded line keeps its own timetable");
+  useStore.getState().coordinateLines("G", "G");
+  useStore.setState({ lines: [{ ...base }, line("H", ["x", "y"])] });
+  useStore.getState().coordinateLines("G", "H");
+  assert.equal(useStore.getState().lines.find((l) => l.id === "G")!.gtfsSchedule, undefined, "coordination needs the takt model");
+});
+
+test("night-only lines form their own network; the map hides the other one and widths follow the night takt", () => {
+  const night = { ...line("62", ["x", "y"], 30), takt: Object.fromEntries(Object.keys(DEFAULT_TAKT).map((p) => [p, p.endsWith("night") ? 30 : null])) as TransitLine["takt"] };
+  const day = { ...line("1", ["x", "y"], 10), takt: { ...line("1", ["x", "y"], 10).takt, wd_night: null, we_night: null } };
+  const both = line("3", ["x", "y"], 10), drawing = { ...line("new", ["x"]), takt: Object.fromEntries(Object.keys(DEFAULT_TAKT).map((p) => [p, null])) as TransitLine["takt"] };
+  assert.deepEqual([night, day, both, drawing].map(isNightLine), [true, false, false, false]);
+  const lines = [night, day, both, drawing];
+  assert.deepEqual(linesForView(lines, "day").map((l) => l.visible), [false, true, true, true]);
+  assert.deepEqual(linesForView(lines, "night").map((l) => l.visible), [true, false, true, false]);
+  assert.equal(linesForView(lines, "night"), linesForView(lines, "night"), "stable for the map geometry cache");
+  assert.equal(linesForView(lines, "night")[2].takt.wd_am, null, "night width uses the night takt");
+  useStore.setState({ access: "local", lines, serviceView: "day", selectedLineId: null });
+  useStore.getState().selectLine("62");
+  assert.equal(useStore.getState().serviceView, "night", "selecting a night line shows the night network");
+  useStore.getState().selectLine("1");
+  assert.equal(useStore.getState().serviceView, "day");
 });

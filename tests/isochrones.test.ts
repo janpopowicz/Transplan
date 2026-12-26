@@ -60,7 +60,7 @@ test("origin access, nearby platform transfers and final walking consume time", 
   assert.equal(timeAt([first, second], "s2", { stops: [...stops, platform] }), 18);
   const start: Coord = [origin[0], origin[1] - 0.001];
   assert.equal(timeAt([first], "s1", { origin: start, departureMinute: 0 }), 13);
-  assert.ok(Math.abs(timeAt([first], "s1", { origin: start }) - (8 + haversine(start, origin) / WALK_METERS_PER_MIN)) <= 0.25);
+  assert.ok(Math.abs(timeAt([first], "s1", { origin: start }) - (8 + haversine(start, origin) / WALK_METERS_PER_MIN)) <= 0.5);
 });
 
 test("choose the earliest route and reject invalid headways / segment times", () => {
@@ -176,9 +176,10 @@ test("coordination staggers two 15-minute services and respects the network time
   const routes = ["A", "B"].map((id) => ({ ...line(id, ["s0", "s1", "s2"]), coordinationId: "group",
     departureOffsetMin: 2, takt: { ...DEFAULT_TAKT, wd_am: 15 } }));
   const runs = buildTimetable(routes, "wd_am");
-  assert.equal(runs[0].phase, 2); assert.equal(runs[1].phase, 9.5);
-  assert.equal(timeAt(routes, "s1"), 6.75);
-  assert.equal(timeAt(routes, "s2"), 9.75);
+  assert.equal(runs[0].phase, 2); assert.equal(runs[1].phase, 10);
+  // Departures 2, 10, 17, 25 …; minute samples 0.5 … 14.5 wait 56.5 min in total.
+  assert.ok(Math.abs(timeAt(routes, "s1") - (3 + 56.5 / 15)) < 1e-9);
+  assert.ok(Math.abs(timeAt(routes, "s2") - (6 + 56.5 / 15)) < 1e-9);
   assert.equal(timeAt(routes, "s1", { departureMinute: 0 }), 5);
   assert.equal(timeAt(routes, "s1", { departureMinute: 0.1 }), 4.9);
 });
@@ -188,9 +189,9 @@ test("best, worst and P90 summarize complete journeys rather than individual edg
   assert.equal(timeAt(routes, "s2", { departureMinute: 0 }), 7);
   assert.equal(timeAt(routes, "s2", { departureMinute: 0.01 }), 16.99);
   assert.equal(timeAt(routes, "s2", { scenario: "mean" }), 12);
-  assert.equal(timeAt(routes, "s2", { scenario: "best" }), 7.25);
-  assert.equal(timeAt(routes, "s2", { scenario: "worst" }), 16.75);
-  assert.equal(timeAt(routes, "s2", { scenario: "p90" }), 15.75);
+  assert.equal(timeAt(routes, "s2", { scenario: "best" }), 7.5);
+  assert.equal(timeAt(routes, "s2", { scenario: "worst" }), 16.5);
+  assert.equal(timeAt(routes, "s2", { scenario: "p90" }), 15.5);
 });
 
 test("a coordinated corridor cannot give its short wait to a specific branch", () => {
@@ -230,7 +231,7 @@ test("coordination uses travel to the corridor, ignores inactive members, and re
 test("incremental hourly simulation matches independent searches for every statistic", () => {
   const routes = [line("A", ["s0", "s1", "s2"]), { ...line("B", ["s1", "s3"], 4), departureOffsetMin: 4.5 },
     { ...line("C", ["s0", "s3"], 12), departureOffsetMin: 1, takt: { ...DEFAULT_TAKT, wd_am: 7.5 } }];
-  const samples = Array.from({ length: 120 }, (_, i) => calculateAccessibility({ ...request, lines: routes, departureMinute: (i + 0.5) / 2 }));
+  const samples = Array.from({ length: 60 }, (_, i) => calculateAccessibility({ ...request, lines: routes, departureMinute: i + 0.5 }));
   for (const scenario of ["mean", "best", "worst", "p90"] as const) {
     const result = calculateAccessibility({ ...request, lines: routes, scenario });
     for (const [id, actual] of result.stopTimes) {
@@ -249,10 +250,10 @@ test("three coordinated lines keep actual five-minute departures; unequal takts 
   assert.equal(timeAt(routes, "s1"), 5.5);
   const mixed = [routes[0], { ...routes[1], takt: { ...routes[1].takt, wd_am: 20 } }];
   const runs = buildTimetable(mixed, "wd_am");
-  const empirical = Array.from({ length: 120 }, (_, i) => {
-    const departure = (i + .5) / 2;
+  const empirical = Array.from({ length: 60 }, (_, i) => {
+    const departure = i + .5;
     return Math.min(...runs.map((run) => nextDeparture(departure, run.phase, run.headway) + 3)) - departure;
-  }).reduce((a, b) => a + b, 0) / 120;
+  }).reduce((a, b) => a + b, 0) / 60;
   assert.ok(Math.abs(timeAt(mixed, "s1") - empirical) < 1e-8);
   const inactive = { ...routes[1], takt: { ...routes[1].takt, wd_am: null } };
   assert.equal(buildTimetable([{ ...routes[0], departureOffsetMin: 2 }, inactive], "wd_am")[0].phase, 2);

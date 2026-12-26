@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, type ReactNode } from "react";
+import { useCallback, useId, useRef, useState, type ReactNode } from "react";
 import { PERIODS } from "../constants";
 import type { PeriodId } from "../constants";
 import { formatTakt, tripsPerHour } from "../lib/geo";
@@ -18,14 +18,22 @@ export function TaktGrid({
 }) {
   const weekday = PERIODS.filter((p) => p.group === "weekday");
   const weekend = PERIODS.filter((p) => p.group === "weekend");
-  const peak = minOf(value.wd_am, value.wd_pm);
+  // While dragging only this preview changes; the project (map, timetable,
+  // costs, storage) is updated once on release instead of on every step.
+  const [draft, setDraft] = useState<Partial<Record<PeriodId, number | null>>>({});
+  const shown = { ...value, ...draft } as Record<PeriodId, number | null>;
+  const peak = minOf(shown.wd_am, shown.wd_pm);
+  const commit = useCallback((changes: Partial<Record<PeriodId, number | null>>) => {
+    for (const [id, next] of Object.entries(changes) as [PeriodId, number | null][]) if (value[id] !== next) onChange(id, next);
+    setDraft({});
+  }, [value, onChange]);
 
   return (
     <div className="takt" style={{ ["--takt-fill" as string]: color ?? "var(--accent)", ["--takt-height" as string]: `${(TAKT_STEPS.length - 1)*24}px` }}>
       <h3>Takt w ciągu dnia</h3>
       <p className="muted">Przeciągnij słupki. Każdy takt ma równy odstęp; wyżej = częściej.</p>
-      <ProfileBand title="Dzień powszedni" periods={weekday} value={value} onChange={onChange} />
-      <ProfileBand title="Weekend" periods={weekend} value={value} onChange={onChange} />
+      <ProfileBand title="Dzień powszedni" periods={weekday} value={shown} onPreview={setDraft} onCommit={commit} onChange={onChange} />
+      <ProfileBand title="Weekend" periods={weekend} value={shown} onPreview={setDraft} onCommit={commit} onChange={onChange} />
       <p className="takt-foot">
         Szczyt: {formatTakt(peak)} · {tripsPerHour(peak)} kursów/h
       </p>
@@ -38,15 +46,25 @@ function ProfileBand({
   title,
   periods,
   value,
+  onPreview,
+  onCommit,
   onChange,
 }: {
   title: string;
   periods: readonly (typeof PERIODS)[number][];
   value: Record<PeriodId, number | null>;
+  onPreview: (draft: Partial<Record<PeriodId, number | null>>) => void;
+  onCommit: (changes: Partial<Record<PeriodId, number | null>>) => void;
   onChange: (period: PeriodId, v: number | null) => void;
 }) {
   const dragging = useRef(false);
   const last = useRef<Partial<Record<PeriodId, number | null>>>({});
+  const finish = () => {
+    if (!dragging.current) return;
+    dragging.current = false;
+    onCommit(last.current);
+    last.current = {};
+  };
 
   const paint = useCallback(
     (clientX: number, clientY: number) => {
@@ -57,11 +75,11 @@ function ProfileBand({
       if (!track) return;
       const id = col.dataset.period as PeriodId;
       const next = taktFromY(clientY, track.getBoundingClientRect());
-      if (last.current[id] === next) return;
-      last.current[id] = next;
-      onChange(id, next);
+      if (id in last.current && last.current[id] === next) return;
+      last.current = { ...last.current, [id]: next };
+      onPreview(last.current);
     },
-    [onChange],
+    [onPreview],
   );
 
   return (
@@ -80,12 +98,9 @@ function ProfileBand({
           if (!dragging.current) return;
           paint(e.clientX, e.clientY);
         }}
-        onPointerUp={() => {
-          dragging.current = false;
-        }}
-        onPointerCancel={() => {
-          dragging.current = false;
-        }}
+        onPointerUp={finish}
+        onPointerCancel={finish}
+        onLostPointerCapture={finish}
       >
         <div className="takt-yaxis" aria-hidden>
           <span className="takt-unit">min</span>
@@ -161,7 +176,8 @@ function TaktColumn({
         <div className="takt-bar" style={{ height: `${pct}%` }} />
       </div>
       <div className="takt-lab">
-        <strong>{shortHours(period.hours)}</strong>
+        {/* Start and end on their own lines: every column has the same label height. */}
+        <strong>{shortHours(period.hours).split("–").map((time, i) => <span key={i}>{i ? time : `${time}–`}</span>)}</strong>
         <span>{period.short}</span>
       </div>
     </div>

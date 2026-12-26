@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { TextDecoder } from "node:util";
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -17,7 +18,7 @@ export const securityHeaders = {
 
 /** All entry points, including independently mounted Vite middleware, share this boundary. */
 export function requestUrl(req) {
-  const singletonHeaders = new Set(["host", "authorization", "origin", "content-type", "content-length", "content-encoding", "sec-fetch-site", "transfer-encoding"]);
+  const singletonHeaders = new Set(["x-real-ip", "host", "authorization", "origin", "content-type", "content-length", "content-encoding", "sec-fetch-site", "transfer-encoding"]);
   const seen = new Set();
   for (let i = 0; i < (req.rawHeaders?.length ?? 0); i += 2) {
     const name = req.rawHeaders[i].toLowerCase();
@@ -133,7 +134,10 @@ export function rateLimit({ perClient = 120, global = 600, windowMs = 60000, max
   const clients = new Map();
   return (req) => {
     if (now() - start >= windowMs) { start = now(); total = 0; clients.clear(); }
-    const key = req.socket?.remoteAddress || "local";
+    const peer = req.socket?.remoteAddress || "local";
+    const client = req.headers?.["x-real-ip"];
+    const key = peer === process.env.TRANSPLAN_TRUSTED_PROXY && isIP(peer) && typeof client === "string" && isIP(client)
+      ? client : peer;
     const count = clients.get(key) || 0;
     if (total >= global || count >= perClient || (!clients.has(key) && clients.size >= maxClients)) throw badRequest(429);
     clients.set(key, count + 1); total++;

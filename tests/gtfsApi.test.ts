@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createGtfsHandler, createGtfsSource } from "../server/gtfs.mjs";
 import { createGtfsArchiveCache } from "../server/gtfsArchives.mjs";
+import { GTFS_IMPORT_VERSION } from "../src/lib/gtfsNetwork";
 
 // A real ZIP containing stops.txt; the server checks integrity before publishing it.
 const archiveBytes = Buffer.from("UEsDBBQAAAAIAL2hX10Om8VjGAAAABkAAAAJAAAAc3RvcHMudHh0Ky7JL4jPTNEpBtF5ibmpXIY6IanFJVwAUEsBAhQDFAAAAAgAvaFfXQ6bxWMYAAAAGQAAAAkAAAAAAAAAAAAAAIABAAAAAHN0b3BzLnR4dFBLBQYAAAAAAQABADcAAAA/AAAAAAA=", "base64");
@@ -14,7 +15,7 @@ test("GTFS API shares downloads, survives restarts and throttles explicit refres
   const dir=await mkdtemp(join(tmpdir(),"transplan-gtfs-api-test-"));
   let downloads=0;
   let clock = Date.now();
-  const download=async()=>{downloads++;await new Promise(resolve=>setTimeout(resolve,10));return {version:1,at:clock,lines:[],feeds:[],stops:[],test:downloads};};
+  const download=async()=>{downloads++;await new Promise(resolve=>setTimeout(resolve,10));return {version:1,importVersion:GTFS_IMPORT_VERSION,at:clock,lines:[],feeds:[],stops:[],test:downloads};};
   const options = {directory:dir,download,now:()=>clock};
   let handler=createGtfsHandler(options);
   const server=createServer((req,res)=>{void handler(req,res,()=>res.writeHead(404).end());});
@@ -158,4 +159,25 @@ test("shared GTFS source refuses yesterday for normalization while the regular A
     await assert.rejects(source({ requireToday: true }), /Today's GTFS/);
     assert.equal(calls, 1);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a fresh snapshot from an older import logic is rebuilt once, and served while the rebuild fails", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "transplan-gtfs-outdated-"));
+  const clock = Date.now();
+  let calls = 0;
+  const old = { version: 1, at: clock, lines: [], stops: [], test: "old" };
+  await writeFile(join(directory, "20261107.json"), JSON.stringify(old));
+  const handler = createGtfsHandler({ directory, now: () => clock, date: () => "20261107", download: async () => {
+    calls++;
+    return { version: 1, importVersion: GTFS_IMPORT_VERSION, at: clock, lines: [], stops: [], test: "rebuilt" };
+  } });
+  const service = await serve(handler);
+  try {
+    assert.equal((await (await fetch(service.url)).json()).test, "rebuilt");
+    assert.equal((await (await fetch(service.url)).json()).test, "rebuilt");
+    assert.equal(calls, 1);
+    await writeFile(join(directory, "20261107.json"), JSON.stringify(old));
+    const offline = await serve(createGtfsHandler({ directory, now: () => clock, date: () => "20261107", download: async () => { calls++; throw new Error("down"); } }));
+    try { assert.equal((await (await fetch(offline.url)).json()).test, "old"); } finally { await offline.close(); }
+  } finally { await service.close(); await rm(directory, { recursive: true, force: true }); }
 });

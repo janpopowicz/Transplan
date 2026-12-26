@@ -4,14 +4,15 @@ import { Map, Popup } from "maplibre-gl";
 import mapWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { KRAKOW_CENTER } from "../constants";
-import { buildRenderSegments } from "../lib/interline";
-import { buildNetworkStopMarkers } from "../lib/networkStops";
+import { buildRenderSegments, type RenderSegment } from "../lib/interline";
+import { buildNetworkStopMarkers, type NetworkStopMarker } from "../lib/networkStops";
 import { isNetworkView } from "../lib/mapViewMode";
-import { distToLine, metersPerPixel, stopGroupLabel } from "../lib/geo";
-import { useStore } from "../store";
-import type { Coord, Stop } from "../types";
+import { distToLine, metersPerPixel, simplifyLine, stopGroupLabel } from "../lib/geo";
+import { snapToTracks, useStore } from "../store";
+import type { Coord, Stop, TransitLine } from "../types";
 import { IsochroneOverlay } from "./IsochroneOverlay";
 import { JourneyPlanner } from "./JourneyPlanner";
+import { linesForView } from "../lib/serviceView";
 import { useJourneyState } from "../lib/journeyState";
 import { useIsochroneState } from "../lib/isochroneState";
 
@@ -80,21 +81,26 @@ export function MapView() {
     map.on("style.load", onReady);
 
     map.on("mousemove", onMove);
+    const snapElement = document.createElement("div");
+    snapElement.className = "track-snap-marker";
+    const snapMarker = new maplibregl.Marker({ element: snapElement });
+    const showSnap = (e: maplibregl.MapMouseEvent) => {
+      const state = useStore.getState();
+      if (state.tool !== "draw-track") { snapMarker.remove(); return; }
+      const coord: Coord = [e.lngLat.lng, e.lngLat.lat];
+      const snapped = snapToTracks(coord, state.tracks);
+      if (snapped === coord) snapMarker.remove();
+      else snapMarker.setLngLat(snapped).addTo(map);
+    };
+    const hideSnap = () => snapMarker.remove();
+    map.on("mousemove", showSnap);
+    map.getCanvas().addEventListener("mouseleave", hideSnap);
     map.on("click", onClick);
     map.on("dblclick", onDblClick);
-    let networkMode = isNetworkView(map.getZoom(), useStore.getState());
-    const onZoom = () => {
-      const next = isNetworkView(map.getZoom(), useStore.getState());
-      if (next === networkMode || !readyRef.current) {
-        networkMode = next;
-        return;
-      }
-      networkMode = next;
-      syncLayers(map);
-    };
-    map.on("zoom", onZoom);
+    // Geometry depends on the final zoom, so rebuild once the gesture ends
+    // (not also mid-animation when crossing the network/detail threshold).
     const onZoomEnd = () => {
-      if (readyRef.current) syncLayers(map);
+      if (readyRef.current) scheduleSync(map);
     };
     map.on("zoomend", onZoomEnd);
 
@@ -102,26 +108,31 @@ export function MapView() {
     ro.observe(rootRef.current);
 
     const unsub = useStore.subscribe((s, prev) => {
+      if (s.tool !== "draw-track") snapMarker.remove();
       if (!mapRef.current || !readyRef.current) return;
       const mapRelevant =
         s.lines !== prev.lines ||
         s.stops !== prev.stops ||
         s.tracks !== prev.tracks ||
         s.selectedStopId !== prev.selectedStopId ||
+        s.selectedTrackId !== prev.selectedTrackId ||
         s.selectedLineId !== prev.selectedLineId ||
+        s.serviceView !== prev.serviceView ||
         s.oppositeHintIds !== prev.oppositeHintIds ||
         s.pendingStop !== prev.pendingStop ||
         s.trackDraft !== prev.trackDraft ||
         s.drawing !== prev.drawing ||
         s.insertSlot !== prev.insertSlot ||
         s.tool !== prev.tool;
-      if (mapRelevant) syncLayers(mapRef.current);
+      if (mapRelevant) scheduleSync(mapRef.current);
     });
 
     return () => {
       unsub();
+      snapMarker.remove();
+      map.getCanvas().removeEventListener("mouseleave", hideSnap);
       ro.disconnect();
-      map.off("zoom", onZoom);
+      cancelScheduledSync(map);
       map.off("zoomend", onZoomEnd);
       map.remove();
       mapRef.current = null;
@@ -172,6 +183,8 @@ function ensureSources(map: Map): void {
   const add = (id: string) => {
     if (!map.getSource(id)) {
       map.addSource(id, { type: "geojson", data: empty });
+      // A fresh (e.g. after a style reload) source is empty: force a refill.
+      delete sourceDeps.get(map)?.[id];
     }
   };
   add(TRACKS);
@@ -231,6 +244,9 @@ function ensureSources(map: Map): void {
       source: TRACKS,
       paint: { "line-color": "transparent", "line-width": 14 },
     });
+    map.addLayer({ id: "tracks-selected", type: "line", source: TRACKS,
+      filter: ["==", ["get", "selected"], true],
+      paint: { "line-color": "#facc15", "line-width": 7, "line-opacity": 0.95 } });
     map.addLayer({
       id: "draft-line",
       type: "line",
@@ -414,7 +430,25 @@ function ensureSources(map: Map): void {
   }
 }
 
+const scheduled = new WeakMap<Map, number>();
+
+/** Coalesce bursts (several store updates, repeated zoom keys) into one rebuild per frame. */
+function scheduleSync(map: Map): void {
+  if (scheduled.has(map)) return;
+  scheduled.set(map, requestAnimationFrame(() => {
+    scheduled.delete(map);
+    syncLayers(map);
+  }));
+}
+
+function cancelScheduledSync(map: Map): void {
+  const frame = scheduled.get(map);
+  if (frame !== undefined) cancelAnimationFrame(frame);
+  scheduled.delete(map);
+}
+
 function syncLayers(map: Map): void {
+  cancelScheduledSync(map);
   try {
     syncLayersInner(map);
   } catch (err) {
@@ -422,80 +456,46 @@ function syncLayers(map: Map): void {
   }
 }
 
-function syncLayersInner(map: Map): void {
-  if (!map.isStyleLoaded?.() && !map.getSource(TRACKS)) {
-    ensureSources(map);
-  } else if (!map.getSource(TRACKS)) {
-    ensureSources(map);
-  }
-  if (!map.getSource(TRACKS)) return;
-  const s = useStore.getState();
-  // Keep the shaping handles visible above the wider line strokes.
-  map.moveLayer("route-waypoint-line");
-  map.moveLayer("route-waypoint-dots");
-  const selected = s.selectedStopId;
-  const drawing = s.drawing;
-  const editedLine = s.lines.find((line) => line.id === (drawing?.lineId ?? s.selectedLineId));
-  const waypointCoords = [...(editedLine?.segments.flatMap((segment) => segment.waypoints ?? []) ?? []),
-    ...(drawing?.waypoints ?? [])];
-  setData(map, WAYPOINTS, { type: "FeatureCollection", features: waypointCoords.map((coord) => ({
-    type: "Feature", properties: {}, geometry: { type: "Point", coordinates: coord },
-  })) });
-  setData(map, WAYPOINT_DRAFT, { type: "FeatureCollection", features: (drawing?.waypointLegs ?? []).map((geometry) => ({
-    type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: geometry },
-  })) });
-  const modeFilter: "bus" | "tram" | null =
-    drawing?.mode ??
-    (s.insertSlot
-      ? (s.lines.find((l) => l.id === s.insertSlot?.lineId)?.mode ?? null)
-      : null) ??
-    (s.tool === "draw-bus" ? "bus" : s.tool === "draw-tram" ? "tram" : null);
+/** Last inputs per source: skip rebuilding and re-uploading unchanged GeoJSON. */
+const sourceDeps = new WeakMap<Map, Record<string, readonly unknown[]>>();
 
-  const showRoads = s.tool === "toggle-construction";
-  const trackFc: GeoJSON.FeatureCollection = {
-    type: "FeatureCollection",
-    features: s.tracks
-      .filter((t) => showRoads || (t.kind ?? "tram") !== "road" || t.construction)
-      .map((t) => ({
-      type: "Feature",
-      properties: {
-        id: t.id,
-        construction: t.construction,
-        local: t.source === "local",
-        kind: t.kind ?? "tram",
-      },
-      geometry: { type: "LineString", coordinates: t.geometry },
-    })),
-  };
-  setData(map, TRACKS, trackFc);
+function changed(map: Map, id: string, deps: readonly unknown[]): boolean {
+  let all = sourceDeps.get(map);
+  if (!all) sourceDeps.set(map, all = {});
+  const prev = all[id];
+  if (prev && prev.length === deps.length && prev.every((v, i) => Object.is(v, deps[i]))) return false;
+  all[id] = deps;
+  return true;
+}
 
-  const draftFeatures: GeoJSON.Feature[] = [];
-  if (s.trackDraft) {
-    if (s.trackDraft.vertices.length >= 2) {
-      draftFeatures.push({
-        type: "Feature",
-        properties: { kind: "line" },
-        geometry: { type: "LineString", coordinates: s.trackDraft.vertices },
-      });
-    }
-    for (const v of s.trackDraft.vertices) {
-      draftFeatures.push({
-        type: "Feature",
-        properties: { kind: "vertex" },
-        geometry: { type: "Point", coordinates: v },
-      });
-    }
-  }
-  setData(map, DRAFT, { type: "FeatureCollection", features: draftFeatures });
+interface LineGeometry {
+  render: RenderSegment[];
+  projected: NetworkStopMarker[];
+  lineFc: GeoJSON.FeatureCollection;
+}
 
-  const network = isNetworkView(map.getZoom(), useStore.getState());
-  const metersPerPx = metersPerPixel(map.getCenter().lat, map.getZoom());
-  const render = buildRenderSegments(s.lines, {
-    collapseDirections: network,
-    stops: s.stops,
-    metersPerPx,
-  });
-  setData(map, LINES, {
+/** Recent geometries, so toggling between network and detailed view (or
+ * re-syncing after a selection) reuses the previous result. */
+const geometryCache: { key: readonly unknown[]; value: LineGeometry }[] = [];
+const GEOMETRY_CACHE_SIZE = 4;
+/** Simplify rendered lines to a quarter pixel: invisible, far fewer vertices. */
+const SIMPLIFY_PX = 0.25;
+
+function lineGeometry(lines: TransitLine[], stops: Stop[], network: boolean, zoom: number, lat: number): LineGeometry {
+  // Sub-percent rounding keeps offsets visually exact while letting repeated
+  // syncs at the same view hit the cache.
+  const zoomKey = Math.round(zoom * 100) / 100;
+  const latKey = Math.round(lat * 100) / 100;
+  const key = [lines, stops, network, zoomKey, latKey] as const;
+  const hit = geometryCache.find((entry) => entry.key.every((v, i) => Object.is(v, key[i])));
+  if (hit) return hit.value;
+
+  const metersPerPx = metersPerPixel(latKey, zoomKey);
+  const tolerance = metersPerPx * SIMPLIFY_PX;
+  const render = buildRenderSegments(lines, { collapseDirections: network, stops, metersPerPx })
+    .map((r) => ({ ...r, geometry: simplifyLine(r.geometry, tolerance) }));
+  const projected = network ? buildNetworkStopMarkers(lines, stops, render) : [];
+  const lineFc: GeoJSON.FeatureCollection = {
     type: "FeatureCollection",
     features: render.map((r) => ({
       type: "Feature",
@@ -510,85 +510,175 @@ function syncLayersInner(map: Map): void {
       },
       geometry: { type: "LineString", coordinates: r.geometry },
     })),
-  });
+  };
+  const value = { render, projected, lineFc };
+  geometryCache.unshift({ key, value });
+  geometryCache.length = Math.min(geometryCache.length, GEOMETRY_CACHE_SIZE);
+  return value;
+}
 
-  const visibleStops = s.stops.filter((st) => {
-    if (!modeFilter) return true;
-    return st.modes.includes(modeFilter);
-  });
-
-  const projected = network ? buildNetworkStopMarkers(s.lines, s.stops, render) : [];
-  const markers = network
-    ? projected.map((marker) => ({ ...marker, network: 1 }))
-    : visibleStops.map((stop) => ({ group: [stop], coord: [stop.lon, stop.lat] as Coord,
-      network: 0, lineId: "", color: "#fff", radius: 0, direction: null }));
-  for (const marker of markers) {
-    if (marker.direction === null || map.hasImage(`stop-triangle-${marker.color}`)) continue;
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 32;
-    const ctx = canvas.getContext("2d")!;
-    ctx.beginPath();
-    ctx.moveTo(16, 3); ctx.lineTo(29, 28); ctx.lineTo(3, 28); ctx.closePath();
-    ctx.fillStyle = "#fff"; ctx.strokeStyle = marker.color; ctx.lineWidth = 3;
-    ctx.lineJoin = "round"; ctx.fill(); ctx.stroke();
-    map.addImage(`stop-triangle-${marker.color}`, ctx.getImageData(0, 0, 32, 32), { pixelRatio: 2 });
+function syncLayersInner(map: Map): void {
+  if (!map.getSource(TRACKS)) ensureSources(map);
+  if (!map.getSource(TRACKS)) return;
+  const s = useStore.getState();
+  // Keep the shaping handles visible above the wider line strokes.
+  map.moveLayer("route-waypoint-line");
+  map.moveLayer("route-waypoint-dots");
+  const selected = s.selectedStopId;
+  const drawing = s.drawing;
+  const editedLineId = drawing?.lineId ?? s.selectedLineId;
+  if (changed(map, WAYPOINTS, [s.lines, editedLineId, drawing?.waypoints])) {
+    const editedLine = s.lines.find((line) => line.id === editedLineId);
+    const waypointCoords = [...(editedLine?.segments.flatMap((segment) => segment.waypoints ?? []) ?? []),
+      ...(drawing?.waypoints ?? [])];
+    setData(map, WAYPOINTS, { type: "FeatureCollection", features: waypointCoords.map((coord) => ({
+      type: "Feature", properties: {}, geometry: { type: "Point", coordinates: coord },
+    })) });
   }
-  const stopFeatures: GeoJSON.Feature[] = markers.map(({ group, coord, network, lineId, color, radius, direction }) => ({
-    type: "Feature",
-    properties: {
-      id: group[0].id,
-      name: network ? stopGroupLabel(group[0].name) : group[0].name,
-      members: group.map((st) => st.id).join("|"),
-      count: group.length,
-      grouped: network && group.length > 1 ? 1 : 0,
-      network, lineId, color, radius, direction: direction ?? 0,
-      directional: direction !== null, triangleImage: `stop-triangle-${color}`,
-      local: group.every((st) => st.source === "local") ? 1 : 0,
-      tram: group.every((st) => st.modes.includes("tram") && !st.modes.includes("bus")) ? 1 : 0,
-    },
-    geometry: { type: "Point", coordinates: coord },
-  }));
+  if (changed(map, WAYPOINT_DRAFT, [drawing?.waypointLegs])) {
+    setData(map, WAYPOINT_DRAFT, { type: "FeatureCollection", features: (drawing?.waypointLegs ?? []).map((geometry) => ({
+      type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: geometry },
+    })) });
+  }
+  const modeFilter: "bus" | "tram" | null =
+    drawing?.mode ??
+    (s.insertSlot
+      ? (s.lines.find((l) => l.id === s.insertSlot?.lineId)?.mode ?? null)
+      : null) ??
+    (s.tool === "draw-bus" ? "bus" : s.tool === "draw-tram" ? "tram" : null);
 
-  setData(map, STOPS, { type: "FeatureCollection", features: stopFeatures });
-
-  setData(map, HINTS, {
-    type: "FeatureCollection",
-    features: s.stops
-      .filter((st) => s.oppositeHintIds.includes(st.id))
-      .map((st) => ({
+  const showRoads = s.tool === "toggle-construction";
+  // Roads can be >100k ways; only rebuild and upload them when they change.
+  if (changed(map, TRACKS, [s.tracks, showRoads, s.selectedTrackId])) {
+    const trackFc: GeoJSON.FeatureCollection = {
+      type: "FeatureCollection",
+      features: s.tracks
+        .filter((t) => showRoads || (t.kind ?? "tram") !== "road" || t.construction)
+        .map((t) => ({
         type: "Feature",
-        properties: { id: st.id },
-        geometry: { type: "Point", coordinates: [st.lon, st.lat] },
+        properties: {
+          id: t.id,
+          construction: t.construction,
+          local: t.source === "local",
+          selected: t.id === s.selectedTrackId,
+          kind: t.kind ?? "tram",
+        },
+        geometry: { type: "LineString", coordinates: t.geometry },
       })),
-  });
+    };
+    setData(map, TRACKS, trackFc);
+  }
 
-  const chosen = selected ? s.stops.find((st) => st.id === selected) : undefined;
-  const selectedCoords = network
-    ? projected.filter((marker) => marker.group.some((st) => st.id === selected)).map((marker) => marker.coord)
-    : chosen ? [[chosen.lon, chosen.lat] as Coord] : [];
-  setData(map, SELECTED, {
-    type: "FeatureCollection",
-    features: selectedCoords.map((coord) => ({
-      type: "Feature", properties: { network: network ? 1 : 0 },
+  if (changed(map, DRAFT, [s.trackDraft])) {
+    const draftFeatures: GeoJSON.Feature[] = [];
+    if (s.trackDraft) {
+      if (s.trackDraft.vertices.length >= 2) {
+        draftFeatures.push({
+          type: "Feature",
+          properties: { kind: "line" },
+          geometry: { type: "LineString", coordinates: s.trackDraft.vertices },
+        });
+      }
+      for (const v of s.trackDraft.vertices) {
+        draftFeatures.push({
+          type: "Feature",
+          properties: { kind: "vertex" },
+          geometry: { type: "Point", coordinates: v },
+        });
+      }
+    }
+    setData(map, DRAFT, { type: "FeatureCollection", features: draftFeatures });
+  }
+
+  const network = isNetworkView(map.getZoom(), s);
+  // Day and night networks are drawn separately (Sidebar switch).
+  const { projected, lineFc } = lineGeometry(linesForView(s.lines, s.serviceView), s.stops, network, map.getZoom(), map.getCenter().lat);
+  if (changed(map, LINES, [lineFc])) setData(map, LINES, lineFc);
+
+  if (changed(map, STOPS, [network ? projected : s.stops, network, modeFilter])) {
+    const visibleStops = s.stops.filter((st) => {
+      if (!modeFilter) return true;
+      return st.modes.includes(modeFilter);
+    });
+    const markers = network
+      ? projected.map((marker) => ({ ...marker, network: 1 }))
+      : visibleStops.map((stop) => ({ group: [stop], coord: [stop.lon, stop.lat] as Coord,
+        network: 0, lineId: "", color: "#fff", radius: 0, direction: null }));
+    for (const marker of markers) {
+      if (marker.direction === null || map.hasImage(`stop-triangle-${marker.color}`)) continue;
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 32;
+      const ctx = canvas.getContext("2d")!;
+      ctx.beginPath();
+      ctx.moveTo(16, 3); ctx.lineTo(29, 28); ctx.lineTo(3, 28); ctx.closePath();
+      ctx.fillStyle = "#fff"; ctx.strokeStyle = marker.color; ctx.lineWidth = 3;
+      ctx.lineJoin = "round"; ctx.fill(); ctx.stroke();
+      map.addImage(`stop-triangle-${marker.color}`, ctx.getImageData(0, 0, 32, 32), { pixelRatio: 2 });
+    }
+    const stopFeatures: GeoJSON.Feature[] = markers.map(({ group, coord, network, lineId, color, radius, direction }) => ({
+      type: "Feature",
+      properties: {
+        id: group[0].id,
+        name: network ? stopGroupLabel(group[0].name) : group[0].name,
+        members: group.map((st) => st.id).join("|"),
+        count: group.length,
+        grouped: network && group.length > 1 ? 1 : 0,
+        network, lineId, color, radius, direction: direction ?? 0,
+        directional: direction !== null, triangleImage: `stop-triangle-${color}`,
+        local: group.every((st) => st.source === "local") ? 1 : 0,
+        tram: group.every((st) => st.modes.includes("tram") && !st.modes.includes("bus")) ? 1 : 0,
+      },
       geometry: { type: "Point", coordinates: coord },
-    })),
-  });
+    }));
 
-  setData(map, PENDING, {
-    type: "FeatureCollection",
-    features: s.pendingStop
-      ? [
-          {
-            type: "Feature",
-            properties: {},
-            geometry: {
-              type: "Point",
-              coordinates: [s.pendingStop.lon, s.pendingStop.lat],
+    setData(map, STOPS, { type: "FeatureCollection", features: stopFeatures });
+  }
+
+  if (changed(map, HINTS, [s.stops, s.oppositeHintIds])) {
+    const hintIds = new Set(s.oppositeHintIds);
+    setData(map, HINTS, {
+      type: "FeatureCollection",
+      features: s.stops
+        .filter((st) => hintIds.has(st.id))
+        .map((st) => ({
+          type: "Feature",
+          properties: { id: st.id },
+          geometry: { type: "Point", coordinates: [st.lon, st.lat] },
+        })),
+    });
+  }
+
+  if (changed(map, SELECTED, [selected, s.stops, network, network ? projected : null])) {
+    const chosen = selected ? s.stops.find((st) => st.id === selected) : undefined;
+    const selectedCoords = network
+      ? projected.filter((marker) => marker.group.some((st) => st.id === selected)).map((marker) => marker.coord)
+      : chosen ? [[chosen.lon, chosen.lat] as Coord] : [];
+    setData(map, SELECTED, {
+      type: "FeatureCollection",
+      features: selectedCoords.map((coord) => ({
+        type: "Feature", properties: { network: network ? 1 : 0 },
+        geometry: { type: "Point", coordinates: coord },
+      })),
+    });
+  }
+
+  if (changed(map, PENDING, [s.pendingStop])) {
+    setData(map, PENDING, {
+      type: "FeatureCollection",
+      features: s.pendingStop
+        ? [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Point",
+                coordinates: [s.pendingStop.lon, s.pendingStop.lat],
+              },
             },
-          },
-        ]
-      : [],
-  });
+          ]
+        : [],
+    });
+  }
 
   const canvas = map.getCanvas();
   canvas.style.cursor =
@@ -754,9 +844,13 @@ function onClick(e: maplibregl.MapMouseEvent): void {
   }
 
   if (st.tool === "select") {
+    const trackHits = map.queryRenderedFeatures(e.point, { layers: ["tracks-hit"] });
+    const trackId = trackHits.find((f) => f.properties?.local === true || f.properties?.local === "true")?.properties?.id as string | undefined;
+    if (trackId) { st.selectTrack(trackId); return; }
     const lineHits = map.queryRenderedFeatures(e.point, { layers: ["lines-main"] });
     const lineId = lineHits[0]?.properties?.lineId as string | undefined;
     st.selectLine(lineId ?? null);
+    st.selectTrack(null);
     if (!lineId) st.selectStop(null);
   }
 }

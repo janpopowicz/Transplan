@@ -1,6 +1,7 @@
 // Run after npm run build. Exercises the actual production bundle in two processes.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { spawn, execFile } from "node:child_process";
 import { mkdtemp, readdir, rm, mkdir, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -10,8 +11,9 @@ import { join } from "node:path";
 import { connect } from "node:net";
 import { once } from "node:events";
 const directory = await mkdtemp(join(tmpdir(), "transplan-production-smoke-")), processes = [];
-async function start() {
+async function start(enabled = true) {
   const child = spawn(process.execPath, ["dist-server/index.mjs"], { env: { ...process.env, NODE_OPTIONS: "", HOST: "127.0.0.1", PORT: "0",
+    TRANSPLAN_QUALITY: enabled ? "1" : "0", TRANSPLAN_FROZEN_WALKING: "",
     TRANSPLAN_DATA_DIR: join(directory, "networks"), TRANSPLAN_MAX_NETWORKS: "1", TRANSPLAN_MAX_STORAGE_BYTES: "1048576",
     TRANSPLAN_GTFS_CACHE_DIR: join(directory, "gtfs"), TRANSPLAN_OSM_CACHE_DIR: join(directory, "osm") }, stdio: ["ignore", "pipe", "pipe"] });
   processes.push(child);
@@ -39,6 +41,9 @@ try {
   const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Warsaw" }).format(new Date()).replaceAll("-", "");
   await mkdir(join(directory, "gtfs"));
   await writeFile(join(directory, "gtfs", `${today}.json`), JSON.stringify({ version: 1, at: Date.now(), lines: [], stops: [], feeds: [] }));
+  const restricted = "http://127.0.0.1:" + await start(false);
+  for (const path of ["/health", "/ready", "/informacje.html"]) assert.equal((await fetch(restricted + path)).status, 200);
+  assert.equal((await fetch(restricted + "/api/network-quality", { method: "POST" })).status, 403);
   const ports = await Promise.all([start(), start()]);
   const responses = await Promise.all(ports.map((port) => fetch(`http://127.0.0.1:${port}/api/networks`, { method: "POST", headers, body: JSON.stringify({ proposal }) })));
   assert.deepEqual(responses.map((r) => r.status).sort(), [201, 507]);
@@ -57,7 +62,12 @@ try {
   for (const port of ports) {
     const response = await fetch(`http://127.0.0.1:${port}/`); assert.equal(response.status, 200);
     assert.equal(response.headers.get("x-frame-options"), "DENY"); assert.equal(response.headers.get("referrer-policy"), "strict-origin");
-    const html = await response.text(), script = /src="([^"]+\.js)"/.exec(html)?.[1]; assert.ok(script);
+    const landing = await response.text();
+    assert.match(landing, /href="\/edytor.html"/);
+    assert.ok(!landing.includes(workers[0]));
+    const editor = await fetch(`http://127.0.0.1:${port}/edytor.html`);
+    const html = await editor.text(), script = /src="([^"]+\.js)"/.exec(html)?.[1]; assert.ok(script);
+    assert.equal((await (await fetch(`http://127.0.0.1:${port}/?network=${created.id}`)).text()), html);
     assert.match(html, /name="referrer" content="strict-origin"/);
     const main = await fetch(`http://127.0.0.1:${port}${script}`);
     assert.equal(main.status, 200);
@@ -80,6 +90,9 @@ try {
   }
   assert.equal(result?.status, "done"); assert.equal(result.completedOrigins, 93);
   assert.equal(result.result.places.length, 88); assert.ok(result.result.scoreKm2 > 0);
+  assert.equal(result.result.normalization.scale, "proposal-baseline-100");
+  assert.equal(result.result.normalization.baselineName, "baseline_roboczy.json");
+  assert.equal(result.result.normalization.baselineDataMatch, false);
   const cachedQuality = await fetch(qualityUrl, { method: "POST", headers, body: JSON.stringify({ proposal, period: "wd_am" }) });
   assert.equal(cachedQuality.status, 200);
   const scaledResponse = await fetch(qualityUrl, { method: "POST", headers, body: JSON.stringify({ proposal, period: "wd_am", scale: "gtfs" }) });
@@ -93,11 +106,31 @@ try {
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.equal(scaled?.status, "done");
-  assert.equal(scaled.result.normalization.baselineDate, today);
-  // This intentionally empty test GTFS has no gain over walking.
+  // The stored offline baseline scales the result; no reference is computed per request.
+  assert.equal(scaledJob.totalOrigins, 93);
+  assert.match(scaled.result.normalization.baselineDate, /^\d{8}$/);
+  assert.ok(scaled.result.normalization.baselineComputedAt);
+  // A small synthetic extract must never produce a comparable city index.
   assert.equal(scaled.result.normalization.score, null);
-  assert.equal(scaled.result.normalization.reason, "baseline-has-no-transit-gain");
-  console.log(JSON.stringify({ node: process.version, productionProcesses: 2, startup: "pass", sharedQuota: "pass", rotationAndSave: "pass", malformedUrlSurvival: "pass", securityHeadersAndAssets: "pass", mapWorkerAsset: "pass", qualityCatalogAndEmbeddedWorker: "pass", qualityCache: "pass", qualityGtfsScale: "pass" }, null, 2));
+  const run = promisify(execFile);
+  const env = { ...process.env, TRANSPLAN_DATA_DIR: join(directory, "networks"),
+    TRANSPLAN_BACKUP_DIR: join(directory, "backups"), PORT: String(ports[0]) };
+  const backup = await run(process.execPath, ["scripts/backup.mjs"], { env });
+  const restore = join(directory, "restored");
+  await mkdir(restore);
+  await run("tar", ["-xzf", backup.stdout.trim(), "-C", restore]);
+  const { networkStorage } = await import("../server/networkStorage.mjs");
+  const restored = await networkStorage({ dataDir: restore }).current(created.id);
+  assert.equal(restored.revision, 2);
+  assert.deepEqual(restored.proposal, proposal);
+  const monitor = await run(process.execPath, ["scripts/monitor.mjs"], { env: { ...env, TRANSPLAN_MAX_NETWORKS: "10" } });
+  assert.equal(JSON.parse(monitor.stdout).recentBackup, true);
+  const remove = (token) => fetch(url + "/access", { method: "POST", headers: { ...headers, Authorization: "Bearer " + token }, body: JSON.stringify({ action: "delete" }) });
+  assert.equal((await remove(rotated.writeToken)).status, 403);
+  assert.equal((await remove(created.ownerToken)).status, 204);
+  assert.equal((await fetch(url)).status, 404);
+  assert.equal((await fetch(restricted + "/api/networks", { method: "POST", headers, body: JSON.stringify({proposal}) })).status, 201);
+  console.log(JSON.stringify({ node: process.version, productionProcesses: 3, startup: "pass", restoreAndMonitor: "pass", ownerDeletion: "pass", sharedQuota: "pass", rotationAndSave: "pass", malformedUrlSurvival: "pass", securityHeadersAndAssets: "pass", mapWorkerAsset: "pass", qualityCatalogAndEmbeddedWorker: "pass", qualityCache: "pass", qualityGtfsScale: "pass" }, null, 2));
 } finally {
   await Promise.all(processes.map(async (child) => { if (child.exitCode === null && child.signalCode === null) { const ended = once(child, "exit"); child.kill("SIGTERM"); await ended; } }));
   await rm(directory, { recursive: true, force: true });

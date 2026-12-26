@@ -2,7 +2,7 @@ import { readFile, readdir, mkdir, stat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { importGtfsNetwork } from "../src/lib/gtfsNetwork.ts";
+import { importGtfsNetwork, krakowServiceKind, GTFS_IMPORT_VERSION } from "../src/lib/gtfsNetwork.ts";
 import { atomicWrite, getGtfsArchives, gtfsFeeds as feeds } from "./gtfsArchives.mjs";
 import { noBody, queryParams, rateLimit, safeHandler, badRequest } from "./security.mjs";
 import { parseProposal } from "../src/lib/proposal.ts";
@@ -26,7 +26,8 @@ export async function readGtfsArchives(archives) {
 
 export async function downloadGtfsNetwork(date = warsawDate(), options = {}) {
   const archives = await getGtfsArchives(options);
-  return importGtfsNetwork(await readGtfsArchives(archives), date);
+  // ZTP Kraków feeds: night lines keep night periods only, day lines no night ghosts.
+  return importGtfsNetwork(await readGtfsArchives(archives), date, Date.now(), { serviceKind: krakowServiceKind });
 }
 
 export function createGtfsSource({ directory = process.env.TRANSPLAN_GTFS_CACHE_DIR || "data/gtfs", download = downloadGtfsNetwork,
@@ -71,10 +72,12 @@ export function createGtfsSource({ directory = process.env.TRANSPLAN_GTFS_CACHE_
     if (typeof today !== "string" || !/^\d{8}$/.test(today)) throw new Error("Invalid GTFS date");
     await load(today);
     try {
-      const stale = !cached || cachedDate !== today || now() - cached.at >= maxAge;
+      // A snapshot from an older import logic stays a fallback but is rebuilt.
+      const outdated = !!cached && cached.importVersion !== GTFS_IMPORT_VERSION;
+      const stale = !cached || cachedDate !== today || now() - cached.at >= maxAge || outdated;
       if ((stale || (forced && now() - cached.at >= minRefreshAge)) && now() >= retryAt) {
         const work = refresh(today, forced);
-        if (!cached || forced || requireToday) await work;
+        if (!cached || forced || requireToday || outdated) await work;
         else void work.catch(() => {});
       }
       if (!cached) throw new Error("GTFS retry cooldown");

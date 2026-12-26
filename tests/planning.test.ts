@@ -24,7 +24,8 @@ test("network cost uses both directions and the duration of active timetable per
   // Three hours at a 10-minute takt: 18 departures in each direction, 36 km.
   assert.ok(Math.abs(weekday.vehicleKm - 36) < 1e-6);
   assert.ok(Math.abs(weekday.cost - 36 * 14.09) < 1e-6);
-  assert.ok(Math.abs(dailyLineCost(route, "weekend").cost - 24 * 14.09) < 1e-6);
+  // Weekend morning 4:00–10:00 at 20 minutes: 18 departures each way.
+  assert.ok(Math.abs(dailyLineCost(route, "weekend").cost - 36 * 14.09) < 1e-6);
   const network = dailyNetworkCost([route, { ...route, id: "tram", mode: "tram" }], "weekday");
   assert.ok(Math.abs(network.cost - 36 * (14.09 + 28.33)) < 1e-6);
   assert.equal(dailyNetworkCost([], "weekday").cost, 0);

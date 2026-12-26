@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { activeServices, representativeDate, fitGtfsProfile, importGtfsNetwork, splitGtfsShape, type NetworkFeed } from "../src/lib/gtfsNetwork";
+import { activeServices, representativeDate, fitGtfsProfile, importGtfsNetwork, splitGtfsShape, krakowServiceKind, type NetworkFeed } from "../src/lib/gtfsNetwork";
 import { buildDailyTimetable, dailyStopDepartures, shiftDeparture } from "../src/lib/timetable";
 import { parseProposal } from "../src/lib/proposal";
 import { encodeStoredState, decodeStoredState } from "../src/lib/storageCodec";
@@ -53,8 +53,8 @@ test("headways and independent direction phases fit the same rounded departure g
   assert.equal(fitGtfsProfile(times,"wd_pm"),null);
   assert.equal(fitGtfsProfile([9*60,12*60].map(t=>t*60),"wd_mid")!.headway,180);
   const rounded=fitGtfsProfile([362,377,393,408,423,438].map(t=>t*60),"wd_am")!;
-  assert.equal(rounded.headway,15);assert.ok(rounded.phase%0.5===0);
-  const night=fitGtfsProfile([23*60+3,24*60+3,25*60+3].map(t=>t*60),"wd_night")!;
+  assert.equal(rounded.headway,15);assert.ok(Number.isInteger(rounded.phase));
+  const night=fitGtfsProfile([23*60+33,24*60+33,25*60+33].map(t=>t*60),"wd_night")!;
   assert.equal(night.headway,60);assert.equal(night.phase,3);assert.ok(night.window[1]<300);
 });
 
@@ -82,7 +82,8 @@ test("shape splitting follows loops monotonically and marks missing shapes for d
 });
 
 test("imported service windows prevent invented reverse trips and survive changing phases",()=>{
-  const line=importGtfsNetwork([fixture()],"20261031").lines[0];
+  // The takt model after the first edit (without the real GTFS timetable).
+  const {gtfsSchedule:_real,...line}=importGtfsNetwork([fixture()],"20261031").lines[0];
   line.serviceWindows!.wd_am={outbound:[0,180]};
   const runs=buildDailyTimetable([line],"weekday");
   assert.ok(runs.every(r=>r.direction==="outbound"));
@@ -93,12 +94,13 @@ test("imported service windows prevent invented reverse trips and survive changi
 });
 
 test("night schedules cover midnight without duplicating departures or extending daytime service all night",()=>{
-  const line=importGtfsNetwork([fixture()],"20261031").lines[0];
+  const {gtfsSchedule:_real,...line}=importGtfsNetwork([fixture()],"20261031").lines[0];
   line.takt.wd_night=60;line.departureOffsets!.wd_night={outbound:3};line.serviceWindows!.wd_night={outbound:[0,181]};
   const runs=buildDailyTimetable([line],"weekday");
   const times=dailyStopDepartures(runs,line.id,"outbound",line.outboundStopIds[0]);
-  assert.ok(times.includes(3));assert.ok(times.includes(63));assert.ok(times.includes(1383));assert.ok(!times.includes(183));
-  assert.ok(runs.find(r=>r.period==="wd_night")!.departures.includes(-57));
+  // Night starts at 23:30: 23:33, 0:33, 1:33; the window ends before 2:33.
+  assert.ok(times.includes(33));assert.ok(times.includes(93));assert.ok(times.includes(1413));assert.ok(!times.includes(153));
+  assert.ok(runs.find(r=>r.period==="wd_night")!.departures.includes(-27));
 });
 
 test("large project storage round-trips exact coordinates and legacy JSON stays readable",()=>{
@@ -185,4 +187,54 @@ test("the same ordered platforms with inconsistent direction labels form one pat
   feed.tables["trips.txt"]=trips.join("\n");feed.tables["stop_times.txt"]=calls.join("\n");
   const network=importGtfsNetwork([feed],"20261031");
   assert.equal(network.lines.length,2);assert.equal(network.report.variants,1);
+});
+
+/** Append trips of one stop pattern to a fixture feed (minutes after midnight). */
+function addTrips(feed: NetworkFeed, prefix: string, ids: string[], direction: number, count: number, start: number, step: number, route = "r") {
+  const time = (minute: number) => `${Math.floor(minute/60)}:${String(minute%60).padStart(2,"0")}:00`;
+  for (let i = 0; i < count; i++) {
+    feed.tables["trips.txt"] += `\n${route},daily,${prefix}${i},${direction},shape`;
+    ids.forEach((stop, j) => { feed.tables["stop_times.txt"] += `\n${prefix}${i},${time(start+i*step+j*3)},${time(start+i*step+j*3)},${stop},${j+1}`; });
+  }
+}
+
+test("evening depot short turns are left out and one-stop detours join the main variant", () => {
+  const feed = fixture();
+  feed.tables["stops.txt"] += "\nx,Depot loop,01,50.0605,19.945";
+  // b → c is a contiguous part of a → b → c; the fixture already has one such depot trip.
+  addTrips(feed, "depot-evening", ["b", "c"], 0, 6, 20 * 60, 20);
+  const base = importGtfsNetwork([fixture()], "20261031"), network = importGtfsNetwork([feed], "20261031");
+  assert.deepEqual(network.lines.map((l) => l.number), base.lines.map((l) => l.number), "no extra variant for depot runs");
+  assert.equal(network.report.shortTurnTrips, 7);
+  const detour = fixture();
+  detour.tables["stops.txt"] += "\nx,Depot loop,01,50.0605,19.945";
+  addTrips(detour, "detour", ["a", "x", "b", "c"], 0, 6, 9 * 60 + 2, 30);
+  const merged = importGtfsNetwork([detour], "20261031");
+  assert.deepEqual(merged.lines.map((l) => l.number), base.lines.map((l) => l.number));
+  assert.equal(merged.report.mergedDetourTrips, 6);
+  assert.deepEqual(merged.lines[0].outboundStopIds, base.lines[0].outboundStopIds, "the main route keeps its stops");
+});
+
+test("Kraków rule: night lines run only 23:30–4:00, day lines never; the real timetable follows the rule", () => {
+  const feed = fixture();
+  feed.tables["routes.txt"] += "\nn,62,900";
+  addTrips(feed, "night-out", ["a", "b", "c"], 0, 6, 23 * 60 + 45, 60, "n");   // 23:45 … 4:45
+  addTrips(feed, "night-in", ["cr", "br", "ar"], 1, 6, 23 * 60 + 50, 60, "n");
+  addTrips(feed, "late", ["a", "b", "c"], 0, 2, 23 * 60 + 35, 20);             // day line after 23:30
+  addTrips(feed, "dawn", ["a", "b", "c"], 0, 4, 4 * 60 + 30, 20);              // day line from 4:30
+  const plain = importGtfsNetwork([feed], "20261031");
+  const ruled = importGtfsNetwork([feed], "20261031", 0, { serviceKind: krakowServiceKind });
+  const day = (n: typeof plain) => n.lines.find((l) => l.gtfsImport!.route === "7")!, night = (n: typeof plain) => n.lines.find((l) => l.number === "62")!;
+  assert.ok(night(plain).takt.wd_early !== null, "without the rule the 4:45 trip leaks into the early morning");
+  assert.equal(night(ruled).takt.wd_early, null);
+  assert.ok(night(ruled).takt.wd_night !== null && night(ruled).takt.we_night !== null);
+  assert.ok(night(ruled).gtfsSchedule!.weekday!.outbound!.every((t) => t % 1440 >= 23 * 60 + 30 || t % 1440 < 4 * 60));
+  assert.ok(day(plain).takt.wd_night !== null && day(plain).takt.we_night !== null);
+  assert.equal(day(ruled).takt.wd_night, null); assert.equal(day(ruled).takt.we_night, null);
+  // 4:30 trips now belong to the weekend morning (4:00–10:00) and stay.
+  assert.ok(day(ruled).takt.we_morn !== null && day(ruled).gtfsSchedule!.weekend!.outbound!.includes(4 * 60 + 30));
+  assert.ok(!day(ruled).gtfsSchedule!.weekday!.outbound!.includes(23 * 60 + 35));
+  assert.ok(ruled.report.nightRuleTrips! > 0);
+  assert.equal(krakowServiceKind("69", "tram"), "night"); assert.equal(krakowServiceKind("6", "tram"), "day");
+  assert.equal(krakowServiceKind("608", "bus"), "night"); assert.equal(krakowServiceKind("902", "bus"), "night"); assert.equal(krakowServiceKind("502", "bus"), "day");
 });

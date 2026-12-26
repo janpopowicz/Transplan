@@ -1,0 +1,22 @@
+[Unit]
+Description=Transplan
+After=network.target
+
+[Service]
+User=transplan
+WorkingDirectory=/opt/transplan
+EnvironmentFile=/etc/transplan.env
+ExecStart=/usr/bin/node dist-server/index.mjs
+Restart=on-failure
+RestartSec=5
+StateDirectory=transplan
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+MemoryHigh=2G
+MemoryMax=3G
+
+[Install]
+WantedBy=multi-user.target

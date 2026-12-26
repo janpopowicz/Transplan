@@ -6,11 +6,25 @@ import { haversine } from "./geo";
 import { modulo, periodEndMinute, periodStartMinute } from "./timetable";
 
 export interface NetworkFeed { id: string; mode: "tram" | "bus"; tables: Record<string, string> }
+/** Bump when the import logic changes so cached snapshots are rebuilt. */
+export const GTFS_IMPORT_VERSION = 3;
 export interface GtfsNetwork {
-  version: 1; at: number; feeds: { id: string; version: string; weekday: string; weekend: string }[];
+  version: 1; importVersion?: number; at: number; feeds: { id: string; version: string; weekday: string; weekend: string }[];
   lines: TransitLine[]; stops: Stop[];
-  report: { variants: number; skippedPatterns: number; skippedTrips: number; clippedTrips: number; fallbackSegments: number };
+  report: { variants: number; skippedPatterns: number; skippedTrips: number; clippedTrips: number; fallbackSegments: number;
+    /** Trips of rare short turns (depot runs) left out, and trips of small detours merged into their main variant. */
+    shortTurnTrips?: number; mergedDetourTrips?: number;
+    /** Departures dropped by the day/night line rule. */
+    nightRuleTrips?: number };
 }
+/** "night" lines only run 23:30–4:00 (the night periods); "day" lines never do. */
+export type ServiceKind = "day" | "night";
+/** Kraków numbering: night trams 6x, night buses 6xx and 9xx. A convention used
+ * to validate the official feed on import, never a rule for edited lines. */
+export function krakowServiceKind(route: string, mode: "tram" | "bus"): ServiceKind {
+  return (mode === "tram" ? /^6\d$/ : /^[69]\d\d$/).test(route) ? "night" : "day";
+}
+export interface GtfsImportOptions { serviceKind?: (route: string, mode: "tram" | "bus") => ServiceKind | undefined }
 const median = (values: number[]) => { const s = [...values].sort((a,b)=>a-b); return s.length ? (s[Math.floor((s.length-1)/2)] + s[Math.floor(s.length/2)]) / 2 : 0; };
 const dateKey = (date: Date) => date.toISOString().slice(0,10).replace(/-/g, "");
 export function activeServices(calendar: GtfsRow[], exceptions: GtfsRow[], date: string): Set<string> {
@@ -43,16 +57,24 @@ export function fitGtfsProfile(departures: number[], period: PeriodId, forcedHea
   const raw = gaps.length ? median(gaps) : 60;
   const headway = forcedHeadway ?? [...TAKT_OPTIONS].sort((a,b)=>Math.abs(a-raw)-Math.abs(b-raw) || a-b)[0];
   let phase = 0, best = Infinity;
-  // Half-minute offsets and a circular residual score tolerate a few late trips.
-  for (let candidate=0;candidate<headway;candidate+=.5) {
+  // Whole-minute offsets and a circular residual score tolerate a few late trips.
+  for (let candidate=0;candidate<headway;candidate++) {
     const error = times.reduce((sum,t)=>{ const r = modulo(t-start-candidate+headway/2,headway)-headway/2; return sum+Math.min(r*r,headway*headway/9); },0);
     if (error < best) { best=error;phase=candidate; }
   }
-  return { headway, phase, window: [Math.max(0,times[0]-start-headway/2),Math.min(end-start,times.at(-1)!-start+headway/2+.01)] as [number,number], count:times.length };
+  return { headway, phase, window: [Math.max(0,Math.floor(times[0]-start-headway/2)),Math.min(end-start,Math.ceil(times.at(-1)!-start+headway/2))] as [number,number], count:times.length };
 }
 interface Call { id: string; time: number; arrival: number; sequence: number }
 interface Trip { row: GtfsRow; calls: Call[]; days: number }
-interface Pattern { ids: string[]; trips: Trip[]; direction: string }
+interface Pattern { ids: string[]; trips: Trip[]; direction: string; extra: Trip[] }
+/** First-stop departures of a pattern, including merged detour trips. */
+const departuresOf = (pattern: Pattern, bit: number) => [...pattern.trips, ...pattern.extra].filter((t) => t.days & bit).map((t) => t.calls[0].time);
+/** Weekday trips between 6:00 and 19:00: the regular daytime service. */
+const daytimeTrips = (pattern: Pattern) => pattern.trips.filter((t) => t.days & 1 && t.calls[0].time % 86400 >= 6 * 3600 && t.calls[0].time % 86400 < 19 * 3600).length;
+const isContiguous = (part: string[], whole: string[]) => {
+  for (let i = 0; i + part.length <= whole.length; i++) if (part.every((v, k) => whole[i + k] === v)) return true;
+  return false;
+};
 const signature = (ids: string[]) => JSON.stringify(ids);
 
 /** Split a shape monotonically along stops, including loops. Never snap an
@@ -87,10 +109,10 @@ export function splitGtfsShape(shape: Coord[], stops: Stop[]): { geometry: Coord
   });
 }
 
-export function importGtfsNetwork(feeds: NetworkFeed[], from: string, at = Date.now()): GtfsNetwork {
+export function importGtfsNetwork(feeds: NetworkFeed[], from: string, at = Date.now(), options: GtfsImportOptions = {}): GtfsNetwork {
   const stops=importGtfsStops(feeds.map((f)=>({id:f.id,mode:f.mode,rows:parseGtfsCsv(f.tables["stops.txt"])})));
   const byId=new Map(stops.map((s)=>[s.id,s])), canonical=new Map(stops.flatMap((s)=>(s.gtfsIds??[]).map((id)=>[id,s.id] as const)));
-  const result:GtfsNetwork={version:1,at,feeds:[],lines:[],stops,report:{variants:0,skippedPatterns:0,skippedTrips:0,clippedTrips:0,fallbackSegments:0}};
+  const result:GtfsNetwork={version:1,importVersion:GTFS_IMPORT_VERSION,at,feeds:[],lines:[],stops,report:{variants:0,skippedPatterns:0,skippedTrips:0,clippedTrips:0,fallbackSegments:0,shortTurnTrips:0,mergedDetourTrips:0,nightRuleTrips:0}};
   for(const feed of feeds) {
     const table=(name:string)=>feed.tables[`${name}.txt`] ? parseGtfsCsv(feed.tables[`${name}.txt`]) : [];
     const calendar=table("calendar"),exceptions=table("calendar_dates");
@@ -121,14 +143,38 @@ export function importGtfsNetwork(feeds: NetworkFeed[], from: string, at = Date.
       trip.calls=longest;if(longest.length<2){result.report.skippedTrips++;continue;}
       const ids=longest.map((c)=>c.id),dir=trip.row.direction_id||String(ids[0]>ids.at(-1)!?1:0);
       const list=patterns.get(trip.row.route_id)??new Map<string,Pattern>(),key=signature(ids);
-      const pattern=list.get(key)??{ids,trips:[],direction:dir};pattern.trips.push(trip);list.set(key,pattern);patterns.set(trip.row.route_id,list);
+      const pattern=list.get(key)??{ids,trips:[],direction:dir,extra:[]};pattern.trips.push(trip);list.set(key,pattern);patterns.set(trip.row.route_id,list);
     }
     const selected=new Map<string,Pattern[]>();
     for(const [route,list] of patterns) {
       const ordered=[...list.values()].sort((a,b)=>b.trips.length-a.trips.length || b.ids.length-a.ids.length || signature(a.ids).localeCompare(signature(b.ids)));
       const topByDir=new Map<string,number>();for(const p of ordered)if(!topByDir.has(p.direction))topByDir.set(p.direction,p.trips.length);
       const kept=ordered.filter((p)=>p.trips.length===topByDir.get(p.direction)||p.trips.length>=Math.max(4,Math.ceil(topByDir.get(p.direction)!*.1)));
-      result.report.skippedPatterns+=ordered.length-kept.length;selected.set(route,kept);
+      result.report.skippedPatterns+=ordered.length-kept.length;
+      // A variant is not a separate line when it is (a) the main route with one
+      // or two extra/missing stops, or another platform: its trips join the
+      // main departures; or (b) a short turn — a depot run in the evening or a
+      // morning start — that has no regular daytime service: it is left out.
+      // Short turns that run all day (a strengthened core section) and real
+      // branches with their own stops stay separate variants (A, B…).
+      const stations=(p:Pattern)=>p.ids.map((id)=>byId.get(id)?.stationName??id);
+      const mains=new Map<string,Pattern>();for(const p of kept)if(!mains.has(p.direction))mains.set(p.direction,p);
+      const absorbed=new Set<Pattern>();
+      for(const p of kept){
+        if([...mains.values()].includes(p))continue;
+        for(const main of [mains.get(p.direction),...mains.values()]){
+          if(!main||main===p)continue;
+          const a=stations(p),m=stations(main),inMain=new Set(m),inP=new Set(a);
+          const sameEnds=a[0]===m[0]&&a.at(-1)===m.at(-1);
+          if(sameEnds&&a.filter((x)=>!inMain.has(x)).length<=2&&m.filter((x)=>!inP.has(x)).length<=2){
+            main.extra.push(...p.trips);result.report.mergedDetourTrips!+=p.trips.length;absorbed.add(p);break;
+          }
+          if(isContiguous(a,m)&&daytimeTrips(p)<Math.max(4,.3*daytimeTrips(main))){
+            result.report.shortTurnTrips!+=p.trips.length;absorbed.add(p);break;
+          }
+        }
+      }
+      selected.set(route,kept.filter((p)=>!absorbed.has(p)));
     }
     const needed=new Set([...selected.values()].flatMap((p)=>p.flatMap((v)=>v.trips.map((t)=>t.row.shape_id))));
     const shapes=new Map<string,{sequence:number;coord:Coord}[]>();
@@ -158,10 +204,22 @@ export function importGtfsNetwork(feeds: NetworkFeed[], from: string, at = Date.
         pair.sort((a,b)=>a.direction.localeCompare(b.direction));
         const suffix=pairs.length>1?String.fromCharCode(65+variant):"",number=(route.route_short_name||routeId)+suffix;
         const id=`gtfs-line-${feed.id}-${routeId}-${variant}`, first=byId.get(pair[0].ids[0])!,last=byId.get(pair[0].ids.at(-1)!)!;
+        const kind=options.serviceKind?.(route.route_short_name||routeId,feed.mode);
+        // Night = 23:30–4:00 on the clock, the night periods of both day types.
+        const atNight=(seconds:number)=>{const m=Math.round(seconds/60)%1440;return m>=23*60+30||m<4*60;};
+        const service=new Map<Pattern,Record<number,number[]>>();
+        for(const pattern of pair){
+          const days:Record<number,number[]>={};
+          for(const bit of [1,2]){
+            const all=departuresOf(pattern,bit),kept=kind?all.filter((t)=>kind==="night"?atNight(t):!atNight(t)):all;
+            result.report.nightRuleTrips!+=all.length-kept.length;days[bit]=kept;
+          }
+          service.set(pattern,days);
+        }
         const line:TransitLine={id,number,name:`${first.stationName} — ${last.stationName}`,mode:feed.mode,color:LINE_COLORS[(result.lines.length+(feed.mode==="tram"?0:7))%LINE_COLORS.length],
           vehicle:feed.mode==="tram"?"33m":"12m",visible:true,outboundStopIds:pair[0].ids,inboundStopIds:pair[1]?.ids??[],terminus1Id:first.id,terminus2Id:last.id,segments:[],
           takt:Object.fromEntries(Object.keys(DEFAULT_TAKT).map((p)=>[p,null])) as TransitLine["takt"],layoverMin:5,departureOffsets:{},serviceWindows:{},
-          gtfsImport:{feed:feed.id,route:route.route_short_name||routeId,variant:suffix,weekday,weekend}};
+          gtfsImport:{feed:feed.id,route:route.route_short_name||routeId,variant:suffix,weekday,weekend},gtfsSchedule:{}};
         for(const [index,pattern] of pair.entries()){
           const direction:LineDirection=index?"inbound":"outbound",votes=new Map<string,number>();
           for(const t of pattern.trips)votes.set(t.row.shape_id,(votes.get(t.row.shape_id)??0)+1);
@@ -173,9 +231,14 @@ export function importGtfsNetwork(feeds: NetworkFeed[], from: string, at = Date.
             line.segments.push({id:`${id}-${direction}-${i}`,direction,fromStopId:pattern.ids[i],toStopId:to,geometry:legs[i].geometry.map((c): Coord => [Math.round(c[0]*1e6)/1e6, Math.round(c[1]*1e6)/1e6]),
               travelMin:Math.max(1,Math.round(median(times))),travelTimeSource:"gtfs-import",gtfsSamples:times.length||1});
           });
+          // The real timetable, in whole minutes; the takt below only approximates it.
+          for(const [bit,day] of [[1,"weekday"],[2,"weekend"]] as const){
+            const minutes=[...new Set(service.get(pattern)![bit].map((t)=>Math.round(t/60)))].filter((t)=>t>=0&&t<2880).sort((a,b)=>a-b);
+            if(minutes.length)(line.gtfsSchedule![day]??={})[direction]=minutes;
+          }
           for(const period of PERIODS){
             const bit=period.group==="weekday"?1:2;
-            const fit=fitGtfsProfile(pattern.trips.filter((t)=>t.days&bit).map((t)=>t.calls[0].time),period.id);
+            const fit=fitGtfsProfile(service.get(pattern)![bit],period.id);
             if(!fit)continue;
             line.takt[period.id]=line.takt[period.id]===null?fit.headway:Math.min(line.takt[period.id]!,fit.headway);
             (line.departureOffsets![period.id]??={})[direction]=fit.phase;
@@ -188,7 +251,7 @@ export function importGtfsNetwork(feeds: NetworkFeed[], from: string, at = Date.
           const direction: LineDirection = index ? "inbound" : "outbound", headway = line.takt[period.id];
           if (headway === null || !line.serviceWindows![period.id]?.[direction]) continue;
           const bit = period.group === "weekday" ? 1 : 2;
-          const fit = fitGtfsProfile(pattern.trips.filter((t)=>t.days&bit).map((t)=>t.calls[0].time),period.id,headway)!;
+          const fit = fitGtfsProfile(service.get(pattern)![bit],period.id,headway)!;
           line.departureOffsets![period.id]![direction] = fit.phase;
           line.serviceWindows![period.id]![direction] = fit.window;
         }

@@ -3,6 +3,8 @@
 typedef unsigned int u32;
 typedef unsigned char u8;
 typedef int i32;
+// One departure moment per minute of the hour (0:30, 1:30 … 59:30).
+#define SAMPLES 60
 extern u8 __heap_base;
 static u32 arena;
 void *memcpy(void *dst, const void *src, unsigned long size) {
@@ -30,6 +32,7 @@ typedef struct {
   u32 original_count, *originals, chain_count, *chain_a, *chain_b, *chain_offsets, *chain_nodes;
   double *chain_length, *chain_distances; u8 *chain_flags; double *bucket_sum, *bucket_count;
   u32 tree_count, *tree_nodes, *tree_parents; double *tree_minutes, *full_times;
+  u32 schedule_count, *schedule_offsets; double *schedule_times;
 
 } Solver;
 static void grow_heap(Solver *s) {
@@ -73,8 +76,25 @@ static void record(Solver *s, u32 node, u32 sample, double value) {
   u32 at = s->events++;
   s->previous[at] = head; s->samples[at] = sample; s->values[at] = value; s->heads[node] = at;
 }
-static double departure(double time, double phase, double headway) {
-  return phase + __builtin_ceil((time - phase - 1e-9) / headway) * headway;
+// Whole-minute departure grid, identical to timetable.ts gridDeparture:
+// the k-th departure is phase + floor(k·headway), so 7.5 alternates 7 and 8.
+static double grid(double phase, double headway, double k) { return phase + __builtin_floor(k * headway + 1e-9); }
+static double departure(const Solver *s, double time, double phase, double headway) {
+  if (headway < 0) {
+    // Real timetable -(k + 1): first listed departure + phase (travel from the
+    // first stop) not earlier than `time`, as timetable.ts listDeparture.
+    u32 k = (u32)(-headway) - 1;
+    if (k >= s->schedule_count) return __builtin_inf();
+    u32 lo = s->schedule_offsets[k], hi = s->schedule_offsets[k + 1], end = hi;
+    while (lo < hi) { u32 mid = (lo + hi) >> 1; if (s->schedule_times[mid] + phase < time - 1e-9) lo = mid + 1; else hi = mid; }
+    return lo < end ? s->schedule_times[lo] + phase : __builtin_inf();
+  }
+  double k = __builtin_floor((time - phase) / headway) - 1;
+  while (grid(phase, headway, k) < time - 1e-9) k++;
+  return grid(phase, headway, k);
+}
+void configure_schedules(u32 ptr, u32 count, u32 offsets, u32 times) {
+  Solver *s = (Solver*)ptr; s->schedule_count = count; s->schedule_offsets = (u32*)offsets; s->schedule_times = (double*)times;
 }
 static void relax(Solver *s, u32 to, double time, double start, u32 sample) {
   if (time >= start + s->walking[to] - 1e-9 || time >= s->arrivals[to] - 1e-9) return;
@@ -83,11 +103,12 @@ static void relax(Solver *s, u32 to, double time, double start, u32 sample) {
 static double sum_durations(double walking, double arrival, u32 lo, u32 hi) {
   u32 count = hi - lo + 1;
   if (!__builtin_isfinite(arrival)) return count * walking;
-  if (!__builtin_isfinite(walking)) return count * (arrival - 0.25) - 0.25 * count * (lo + hi);
-  double split = __builtin_floor(2 * (arrival - 0.25 - walking));
+  // Sample i starts at i + 0.5 minutes: one departure moment per minute.
+  if (!__builtin_isfinite(walking)) return count * (arrival - 0.5) - 0.5 * count * (lo + hi);
+  double split = __builtin_floor(arrival - 0.5 - walking);
   i32 last = split < (i32)lo - 1 ? (i32)lo - 1 : split > hi ? (i32)hi : (i32)split;
   u32 walk_count = last - (i32)lo + 1, transit_count = count - walk_count;
-  return walk_count * walking + transit_count * (arrival - 0.25) - 0.25 * transit_count * (last + 1 + hi);
+  return walk_count * walking + transit_count * (arrival - 0.5) - 0.5 * transit_count * (last + 1 + hi);
 }
 u32 create_solver(u32 count, u32 wo, u32 wt, u32 wc, u32 to, u32 tt, u32 tc, u32 headway, u32 phase,
   u32 boarding_count, u32 bf, u32 bt, u32 bp, u32 bh) {
@@ -112,18 +133,18 @@ void solve(u32 ptr, u32 start_node, double start_minutes) {
   }
   u32 boardable = 0;
   for (u32 i = 0; i < s->boarding_count; i++) if (__builtin_isfinite(s->walking[s->board_from[i]])) { boardable = 1; break; }
-  if (boardable) for (i32 sample = 119; sample >= 0; sample--) {
-    double start = (sample + 0.5) * 0.5;
+  if (boardable) for (i32 sample = SAMPLES - 1; sample >= 0; sample--) {
+    double start = sample + 0.5;
     for (u32 i = 0; i < s->boarding_count; i++) {
       double walk = s->walking[s->board_from[i]]; if (!__builtin_isfinite(walk)) continue;
-      double time = departure(start + walk, s->board_phase[i], s->board_headway[i]); u32 to = s->board_to[i];
+      double time = departure(s, start + walk, s->board_phase[i], s->board_headway[i]); u32 to = s->board_to[i];
       if (time < s->arrivals[to] - 1e-9) { s->arrivals[to] = time; push(s, to, time); record(s, to, sample, time); }
     }
     while (s->heap_size) {
       double time; u32 node = pop(s, &time); if (time != s->arrivals[node]) continue;
       for (u32 at = s->walk_offsets[node]; at < s->walk_offsets[node + 1]; at++) relax(s, s->walk_to[at], time + s->walk_cost[at], start, sample);
       for (u32 at = s->transit_offsets[node]; at < s->transit_offsets[node + 1]; at++) {
-        double arrival = s->headway[at] ? departure(time, s->phase[at], s->headway[at]) : time + s->transit_cost[at];
+        double arrival = s->headway[at] ? departure(s, time, s->phase[at], s->headway[at]) : time + s->transit_cost[at];
         relax(s, s->transit_to[at], arrival, start, sample);
       }
     }
@@ -134,8 +155,8 @@ void solve(u32 ptr, u32 start_node, double start_minutes) {
     for (i32 at = s->heads[node]; at >= 0; at = s->previous[at]) {
       u32 hi = s->samples[at]; sum += sum_durations(s->walking[node], s->values[at], lo, hi); lo = hi + 1;
     }
-    if (lo < 120) sum += (120 - lo) * s->walking[node];
-    s->means[node] = sum / 120;
+    if (lo < SAMPLES) sum += (SAMPLES - lo) * s->walking[node];
+    s->means[node] = sum / SAMPLES;
   }
 }
 u32 walking_pointer(u32 ptr) { return (u32)((Solver*)ptr)->walking; }
@@ -159,11 +180,11 @@ void configure_geometry(u32 ptr, u32 original_count, u32 originals, u32 chains, 
   s->bucket_sum = (double*)allocate(longest * sizeof(double)); s->bucket_count = (double*)allocate(longest * sizeof(double));
 }
 static void expand_profile(Solver *s, u32 node, double *out) {
-  double walking = s->walking[node]; for (u32 i = 0; i < 120; i++) out[i] = walking;
+  double walking = s->walking[node]; for (u32 i = 0; i < SAMPLES; i++) out[i] = walking;
   u32 lo = 0;
   for (i32 at = s->heads[node]; at >= 0; at = s->previous[at]) {
     u32 hi = s->samples[at]; double arrival = s->values[at];
-    for (u32 i = lo; i <= hi; i++) { double value = arrival - (i + 0.5) * 0.5; out[i] = value < walking ? value : walking; }
+    for (u32 i = lo; i <= hi; i++) { double value = arrival - (i + 0.5); out[i] = value < walking ? value : walking; }
     lo = hi + 1;
   }
 }
@@ -171,7 +192,7 @@ u32 restore_geometry(u32 ptr) {
   Solver *s = (Solver*)ptr; double *times = s->full_times;
   for (u32 i = 0; i < s->original_count; i++) times[i] = __builtin_inf();
   for (u32 i = 0; i < s->count; i++) times[s->originals[i]] = s->means[i];
-  double pa[120], pb[120];
+  double pa[SAMPLES], pb[SAMPLES];
   for (u32 chain = 0; chain < s->chain_count; chain++) {
     u32 a = s->chain_a[chain], b = s->chain_b[chain], flags = s->chain_flags[chain];
     u32 lo = s->chain_offsets[chain], hi = s->chain_offsets[chain + 1];
@@ -189,7 +210,7 @@ u32 restore_geometry(u32 ptr) {
       double *bucket_sum = s->bucket_sum, *bucket_count = s->bucket_count;
       for (u32 i = 0; i < interior; i++) { bucket_sum[i] = 0; bucket_count[i] = 0; }
       double base = 0, slope = 0;
-      for (u32 sample = 0; sample < 120; sample++) {
+      for (u32 sample = 0; sample < SAMPLES; sample++) {
         double crossing = (pb[sample] + length - pa[sample]) / 2;
         if (crossing <= 0) { base += pb[sample] + length; slope--; }
         else {
@@ -203,7 +224,7 @@ u32 restore_geometry(u32 ptr) {
       }
       for (u32 i = 0; i < interior; i++) {
         base += bucket_sum[i]; slope -= bucket_count[i];
-        times[s->chain_nodes[lo + i]] = (base + slope * distances[i]) / 120;
+        times[s->chain_nodes[lo + i]] = (base + slope * distances[i]) / SAMPLES;
       }
     }
   }

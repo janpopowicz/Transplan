@@ -5,3 +5,11 @@ data
 .DS_Store
 *.local
 .vite
+.env
+.env.*
+!.env.example
+/backups/
+/coverage/
+*.log
+/Optymalizacja/checkpointy/
+/releases/

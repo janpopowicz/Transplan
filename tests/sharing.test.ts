@@ -277,6 +277,9 @@ test("edits made during a save stay pending, offline edits retry, and routing de
       return Response.json({ revision: sent.revision + 1, updatedAt: "today", proposal: sent.proposal });
     };
     await editor.sync.tick();
+    assert.equal(editor.sync.pending, true, "offline retries wait for backoff");
+    await new Promise(resolve => setTimeout(resolve, 2050));
+    await editor.sync.tick();
     assert.equal(editor.sync.pending, false);
     const viewer = client({ ...access, writeToken: null }, initial);
     viewer.setBusy(true);
@@ -478,4 +481,25 @@ test("shared editing leaves recovery to the checkpoint instead of synchronously 
     useStore.setState(previous);
     if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor); else Reflect.deleteProperty(globalThis, "localStorage");
   }
+});
+
+test("sync pauses rejected writes and respects retry deadlines even on manual wake", async () => {
+  const fetchBefore = globalThis.fetch;
+  try {
+    for (const status of [403, 404, 413, 429, 500, 507]) {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls++;
+        return new Response(null, { status, headers: { "Retry-After": "60" } });
+      };
+      const editor = client({ id: "local", writeToken: "test" }, { proposal, revision: 1, updatedAt: "" });
+      editor.local.lines[0].number = "999";
+      await editor.sync.tick(); await editor.sync.tick();
+      assert.equal(calls, 1);
+      assert.equal(editor.status.pending, true);
+      assert.equal(editor.status.paused, ![429, 500].includes(status));
+      await editor.sync.resume();
+      assert.equal(calls, [429, 500].includes(status) ? 1 : 2);
+    }
+  } finally { globalThis.fetch = fetchBefore; }
 });

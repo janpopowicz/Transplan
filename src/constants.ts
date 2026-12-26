@@ -9,7 +9,7 @@ export const BBOX = {
 };
 
 export const PERIODS = [
-  { id: "wd_night", group: "weekday", label: "Noc", short: "noc", hours: "23:00–4:00" },
+  { id: "wd_night", group: "weekday", label: "Noc", short: "noc", hours: "23:30–4:00" },
   {
     id: "wd_early",
     group: "weekday",
@@ -36,22 +36,22 @@ export const PERIODS = [
     group: "weekday",
     label: "Szczyt popołudniowy",
     short: "szczyt",
-    hours: "14:00–18:00",
+    hours: "14:00–18:30",
   },
   {
     id: "wd_eve",
     group: "weekday",
     label: "Wieczór",
     short: "wieczór",
-    hours: "18:00–23:00",
+    hours: "18:30–23:30",
   },
-  { id: "we_night", group: "weekend", label: "Noc", short: "noc", hours: "23:00–6:00" },
+  { id: "we_night", group: "weekend", label: "Noc", short: "noc", hours: "23:30–4:00" },
   {
     id: "we_morn",
     group: "weekend",
     label: "Rano",
     short: "rano",
-    hours: "6:00–10:00",
+    hours: "4:00–10:00",
   },
   {
     id: "we_day",
@@ -65,7 +65,7 @@ export const PERIODS = [
     group: "weekend",
     label: "Późny wieczór",
     short: "wieczór",
-    hours: "19:00–23:00",
+    hours: "19:00–23:30",
   },
 ] as const;
 
@@ -113,12 +113,13 @@ export const LINE_COLORS = [
 export const AVERAGE_SPEED_KMH = { bus: 24, tram: 19 } as const;
 export const DEFAULT_LAYOVER_MIN = 5;
 export const STOP_PAIR_METERS = 90;
-export const SNAP_METERS = 18;
+/** Maximum distance in meters for snapping drawn track points to existing tram vertices. */
+export const SNAP_METERS = 5;
 export const INTERLINE_TOLERANCE_M = 28;
 /** Maximum separation of routes/platforms sharing a network-view corridor. */
 export const DIRECTION_COLLAPSE_M = 80;
 /** Gap between parallel strokes on a shared corridor, in px. */
-export const OFFSET_GAP_PX = 2.2;
+export const OFFSET_GAP_PX = 1.2;
 /** Screen-space length of an offset lane-change at a node. */
 export const OFFSET_BLEND_PX = 22;
 export const OFFSET_BLEND_MIN_M = 12;

@@ -44,8 +44,13 @@ export function GtfsImportDialog({ onClose }: { onClose: () => void }) {
       {network && <>
         <div className="gtfs-summary"><strong>{network.lines.length} linii i wariantów</strong><span>{network.lines.filter((l) => l.mode === "tram").length} tramwajowych · {network.lines.filter((l) => l.mode === "bus").length} autobusowych</span></div>
         <ul className="gtfs-notes">
-          <li>Takty zaokrąglone do wartości edytora, przesunięcia co 30 sekund, osobno dla kierunków i pór dnia. Zachowane ramy kursowania, również w nocy.</li>
-          <li>Regularne warianty otrzymują sufiksy A, B… Pominięto {network.report.skippedPatterns} rzadkich wariantów i {network.report.skippedTrips} kursów bez użytecznej trasy.</li>
+          <li>Takty zaokrąglone do wartości edytora, przesunięcia co minutę, osobno dla kierunków i pór dnia. Zachowane ramy kursowania, również w nocy.</li>
+          <li>Regularne warianty (odgałęzienia i krótsze kursy jeżdżące przez cały dzień) otrzymują sufiksy A, B… Pominięto {network.report.skippedPatterns} rzadkich wariantów i {network.report.skippedTrips} kursów bez użytecznej trasy.</li>
+          {(network.report.shortTurnTrips ?? 0) + (network.report.mergedDetourTrips ?? 0) > 0 && <li>
+            {network.report.shortTurnTrips ?? 0} kursów skróconych (zjazdy i wyjazdy z zajezdni) pominięto, a {network.report.mergedDetourTrips ?? 0} kursów
+            z objazdem przez 1–2 przystanki dołączono do głównej trasy — bez osobnych wariantów.</li>}
+          {(network.report.nightRuleTrips ?? 0) > 0 && <li>Linie nocne (tramwaje 6x, autobusy 6xx i 9xx) kursują tylko w nocy, a linie dzienne nie kursują w nocy
+            w dni robocze, w weekend dopiero od 4:00. Pominięto {network.report.nightRuleTrips} odjazdów spoza tych ram.</li>}
           <li>Obszar projektu ogranicza trasy na granicy Krakowa i okolic. Domyślny tabor: autobus 12 m, tramwaj 33 m.</li>
           {network.report.fallbackSegments > 0 && <li>{network.report.fallbackSegments} odcinków bez poprawnego kształtu trasy połączono bezpośrednio między przystankami.</li>}
         </ul>

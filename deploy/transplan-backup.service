@@ -1,0 +1,13 @@
+[Unit]
+Description=Transplan daily snapshot
+
+[Service]
+Type=oneshot
+User=transplan
+EnvironmentFile=/etc/transplan.env
+WorkingDirectory=/opt/transplan
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/transplan /var/backups/transplan
+ExecStart=/usr/bin/node scripts/backup.mjs

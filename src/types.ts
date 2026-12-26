@@ -67,7 +67,7 @@ export interface LineSegment {
   /** Route shaping points, never passenger stops. */
   waypoints?: Coord[];
   /** Missing on older projects: retain their saved time as a manual value. */
-  travelTimeSource?: "auto" | "gtfs" | "gtfs-import" | "manual";
+  travelTimeSource?: "auto" | "gtfs" | "gtfs-import" | "manual" | "baseline";
   gtfsSamples?: number;
   direction: "outbound" | "inbound";
 }
@@ -92,6 +92,13 @@ export interface TransitLine {
   departureOffsets?: Partial<Record<PeriodId, Partial<Record<LineDirection, number>>>>;
   serviceWindows?: Partial<Record<PeriodId, Partial<Record<LineDirection, [number, number]>>>>;
   gtfsImport?: { feed: string; route: string; variant: string; weekday: string; weekend: string };
+  /** Real GTFS departures from the first stop of each direction, in whole
+   * minutes of the service day (after midnight > 1440). While present, the line
+   * runs exactly by this timetable and the takt is only an approximation for
+   * display; editing the takt, phases, coordination or stops removes it. */
+  gtfsSchedule?: Partial<Record<"weekday" | "weekend", Partial<Record<LineDirection, number[]>>>>;
+  /** The project retimed source GTFS trips for a changed route or interleaving. */
+  gtfsScheduleAdjusted?: true;
   /** Direct coordination partners; each pair has its own common section. */
   coordinatedLineIds?: string[];
   /** Legacy all-member group, migrated to pair links. */

@@ -4,11 +4,11 @@ import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { connect } from "node:net";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAppServer } from "../server/index.mjs";
-import { createNetworkHandler } from "../server/networks.mjs";
+import { configuredStorage, createNetworkHandler } from "../server/networks.mjs";
 import { createOverpassHandler } from "../server/overpass.mjs";
 import { createGeocodeHandler } from "../server/geocode.mjs";
 import { createGtfsHandler } from "../server/gtfs.mjs";
@@ -100,6 +100,22 @@ test("strict project schema rejects malicious nested data, unknown fields, dupli
     (v) => { v.constructionOverrides = JSON.parse('{"__proto__":true}'); },
   ];
   for (const mutation of mutations) { const value = structuredClone(fixture); mutation(value); assert.throws(() => parseProposal(value)); }
+});
+
+test("recovers a project stop omitted between consecutive stops when its legs are unambiguous", () => {
+  const input = structuredClone(fixture);
+  input.localStops.push({ ...input.localStops[0], id: "middle" });
+  const leg = input.lines[0].segments[0];
+  input.lines[0].segments = [{ ...leg, toStopId: "middle" }, { ...leg, id: "second", fromStopId: "middle" }];
+  const repaired = parseProposal(input);
+  assert.deepEqual(repaired.lines[0].outboundStopIds, ["a", "middle", "b"]);
+  assert.deepEqual(repaired.lines[0].segments, input.lines[0].segments);
+  input.lines[0].segments.push({ ...leg, id: "alternative" });
+  const direct = parseProposal(input);
+  assert.deepEqual(direct.lines[0].outboundStopIds, ["a", "b"]);
+  assert.deepEqual(direct.lines[0].segments.map((s) => s.id), ["alternative"]);
+  input.lines[0].segments.push({ ...leg, id: "ambiguous", toStopId: "middle" });
+  assert.throws(() => parseProposal(input), /powiązania/);
 });
 
 test("timetable calculation rejects tiny headways even when the project schema is bypassed", () => {
@@ -208,7 +224,7 @@ test("only the owner can rotate/revoke edit tokens, tokens expire and read links
 
 test("OSM accepts only predefined operations and cannot be used as an arbitrary cross-site proxy", async () => {
   const dir = await directory(); let calls = 0;
-  const app = await service(createOverpassHandler({ directory: dir, fetcher: async (_url, init) => {
+  const app = await service(createOverpassHandler({ directory: dir, log: null, fetcher: async (_url, init) => {
     calls++; assert.equal(init.body, `data=${encodeURIComponent(OSM_QUERIES.tram)}`); return new Response('{"elements":[]}');
   } }));
   try {
@@ -228,7 +244,7 @@ test("OSM accepts only predefined operations and cannot be used as an arbitrary 
 test("OSM limits distinct in-flight operations and cleans obsolete cache keys", async () => {
   const dir = await directory(); await writeFile(join(dir, `${"f".repeat(64)}.json.gz`), "obsolete");
   let calls = 0; const releases: (() => void)[] = [];
-  const app = await service(createOverpassHandler({ directory: dir, fetcher: async () => {
+  const app = await service(createOverpassHandler({ directory: dir, log: null, fetcher: async () => {
     calls++; await new Promise<void>((resolve) => releases.push(resolve)); return new Response('{"elements":[]}');
   } }));
   try {
@@ -280,7 +296,7 @@ test("oversized imports are rejected before reading their file contents", async 
   const before = useStore.getState(); let read = false;
   try {
     useStore.setState({ access: "local" });
-    await assert.rejects(useStore.getState().importJson({ size: 10 * 1024 * 1024 + 1, text: async () => { read = true; return "{}"; } } as File), /10 MB/);
+    await assert.rejects(useStore.getState().importJson({ size: 32 * 1024 * 1024 + 1, text: async () => { read = true; return "{}"; } } as File), /32 MiB/);
     assert.equal(read, false);
   } finally { useStore.setState(before); }
 });
@@ -341,4 +357,78 @@ test("repeated revocation and renewal do not leak storage budget", async () => {
     }
     assert.equal(JSON.parse(await readFile(join(dir, ".budget.json"), "utf8")).bytes, before);
   } finally { await app.close(); await rm(dir, { recursive: true }); }
+});
+
+test("only the configured proxy supplies the rate-limit address", () => {
+  const previous = process.env.TRANSPLAN_TRUSTED_PROXY;
+  try {
+    process.env.TRANSPLAN_TRUSTED_PROXY = "127.0.0.1";
+    const limit = rateLimit({ perClient: 1 });
+    const check = (peer: string, value: string) => limit({ socket: { remoteAddress: peer }, headers: { "x-real-ip": value } });
+    check("127.0.0.1", "192.0.2.1");
+    check("127.0.0.1", "192.0.2.2");
+    check("192.0.2.3", "192.0.2.4");
+    assert.throws(() => check("192.0.2.3", "192.0.2.5"));
+  } finally {
+    if (previous === undefined) delete process.env.TRANSPLAN_TRUSTED_PROXY;
+    else process.env.TRANSPLAN_TRUSTED_PROXY = previous;
+  }
+});
+
+test("disk reserve blocks new shares at 80%, retains existing writes until 90% and protects live polls", async () => {
+  const dataDir = await directory();
+  let disk = .6;
+  const storage = configuredStorage({ dataDir, guard: true, usage: async () => disk });
+  const app = await service(createNetworkHandler({ storage }));
+  const url = app.url + "/api/networks";
+  const create = () => post(url, { proposal: empty });
+  try {
+    const live = await (await create()).json(), old = await (await create()).json(), recent = await (await create()).json();
+    const update = (revision: number) => fetch(url + "/" + recent.id, {
+      method: "PUT", headers: { ...headers, Authorization: "Bearer " + recent.writeToken },
+      body: JSON.stringify({ proposal: empty, revision }),
+    });
+    const age = async (id: string, days: number) => {
+      const t = new Date(Date.now() - days * 86400000);
+      for (const name of ["access.json", "current.json"]) await utimes(join(dataDir, id, name), t, t);
+    };
+    await age(old.id, 60); await age(live.id, 50);
+    assert.deepEqual(await storage.cleanup(), { revisions: 0, networks: 0 });
+    disk = .8;
+    assert.equal((await create()).status, 507);
+    assert.equal((await update(1)).status, 200);
+    await age(recent.id, 7);
+    assert.equal((await fetch(url + "/" + live.id + "?revision=1")).status, 204);
+    assert.deepEqual(await storage.cleanup(), { revisions: 1, networks: 1 });
+    assert.equal((await fetch(url + "/" + old.id)).status, 404);
+    assert.equal((await fetch(url + "/" + live.id)).status, 200);
+    assert.equal((await (await fetch(url + "/" + recent.id)).json()).revision, 2);
+    assert.equal(JSON.parse(await readFile(join(dataDir, ".budget.json"), "utf8")).networks, 2);
+    disk = .9;
+    assert.equal((await update(2)).status, 507);
+    assert.equal((await (await fetch(url + "/" + recent.id)).json()).revision, 2);
+    disk = .7;
+    assert.equal((await create()).status, 201);
+  } finally { await app.close(); await rm(dataDir, { recursive: true }); }
+});
+
+test("reclaiming old revisions alone can relieve pressure without deleting a project", async () => {
+  const dataDir = await directory();
+  let disk = .2;
+  const storage = configuredStorage({ dataDir, guard: true, usage: async () => disk,
+    now: () => Date.now() + 40 * 86400000 });
+  const app = await service(createNetworkHandler({ storage }));
+  const url = app.url + "/api/networks";
+  try {
+    const created = await (await post(url, {proposal: empty})).json();
+    const update = await fetch(url + "/" + created.id, { method: "PUT",
+      headers: { ...headers, Authorization: "Bearer " + created.writeToken },
+      body: JSON.stringify({ proposal: empty, revision: 1 }) });
+    assert.equal(update.status, 200);
+    const { bytes } = JSON.parse(await readFile(join(dataDir, ".budget.json"), "utf8"));
+    const smaller = configuredStorage({ dataDir, guard: true, usage: async () => disk,
+      maxStorageBytes: Math.floor(bytes / .81), now: () => Date.now() + 40 * 86400000 });
+    assert.deepEqual(await smaller.cleanup(), { revisions: 1, networks: 0 });
+    assert.equal((await smaller.current(created.id)).revision, 2);
+  } finally { await app.close(); await rm(dataDir, { recursive: true }); }
 });

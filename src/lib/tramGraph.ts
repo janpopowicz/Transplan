@@ -12,6 +12,8 @@ interface SpatialEdge {
   a: string;
   b: string;
   wayId: string;
+  ca: Coord;
+  cb: Coord;
 }
 
 export interface NetworkSnap {
@@ -36,15 +38,22 @@ export interface EdgeRun {
 const CELL = 0.003;
 /** Conservative meters per cell, so the ring search does not stop early. */
 const CELL_M = 160;
+/** Equirectangular meters per degree of latitude; only used to prune candidates. */
+const M_PER_DEG = 111_195;
+/** Planar estimates may differ slightly from haversine; never prune near the cutoff. */
+const PRUNE_SLACK = 1.01;
+const PRUNE_SLACK_M = 1;
 
 export class TramGraph {
   private adj = new Map<string, Edge[]>();
   private coords = new Map<string, Coord>();
   private wayNodes = new Map<string, string[]>();
   private edgeList: SpatialEdge[] = [];
-  private grid = new Map<string, number[]>();
+  private grid = new Map<number, number[]>();
+  private rev = 0;
 
   clear(): void {
+    this.rev++;
     this.adj.clear();
     this.coords.clear();
     this.wayNodes.clear();
@@ -63,6 +72,7 @@ export class TramGraph {
 
   addTrack(track: TramTrack): void {
     this.removeTrack(track.id);
+    this.rev++;
     const keys: string[] = [];
     for (const c of track.geometry) {
       const k = keyOf(c);
@@ -84,6 +94,7 @@ export class TramGraph {
   removeTrack(id: string): void {
     const nodes = this.wayNodes.get(id);
     if (!nodes) return;
+    this.rev++;
     this.wayNodes.delete(id);
     for (const n of nodes) {
       const edges = this.adj.get(n);
@@ -98,40 +109,71 @@ export class TramGraph {
 
   /** Closest point on any edge, not the stop itself and not only a vertex. */
   nearestOnNetwork(p: Coord, maxM = 220): NetworkSnap | null {
-    const cx = Math.floor(p[0] / CELL);
-    const cy = Math.floor(p[1] / CELL);
+    // Hot path for route tracing (hundreds of thousands of calls on a full
+    // GTFS import): avoid string keys, map lookups and allocations, and only
+    // run haversine for edges whose planar estimate could beat the best one.
+    const px = p[0], py = p[1];
+    const cx = Math.floor(px / CELL);
+    const cy = Math.floor(py / CELL);
+    const kx = M_PER_DEG * Math.cos((py * Math.PI) / 180);
+    const ky = M_PER_DEG;
     let best: NetworkSnap | null = null;
+    let bestDist = Infinity;
+    let bestEdge: SpatialEdge | null = null;
+    let bestX = 0, bestY = 0;
     const maxRing = Math.ceil(maxM / CELL_M) + 1;
     for (let ring = 0; ring <= maxRing; ring++) {
       const ringFloor = ring === 0 ? 0 : (ring - 1) * CELL_M;
-      if (best && ringFloor > best.dist) break;
+      if (bestEdge && ringFloor > bestDist) break;
       if (ringFloor > maxM) break;
       for (let dx = -ring; dx <= ring; dx++) {
         for (let dy = -ring; dy <= ring; dy++) {
           if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
-          const bucket = this.grid.get(`${cx + dx},${cy + dy}`);
+          const bucket = this.grid.get(cellKey(cx + dx, cy + dy));
           if (!bucket) continue;
+          // Skip a whole cell when even its nearest corner is out of reach.
+          const limit = Math.min(maxM, bestDist) * PRUNE_SLACK + PRUNE_SLACK_M;
+          const x0 = (cx + dx) * CELL, y0 = (cy + dy) * CELL;
+          const gx = px < x0 ? x0 - px : px > x0 + CELL ? px - x0 - CELL : 0;
+          const gy = py < y0 ? y0 - py : py > y0 + CELL ? py - y0 - CELL : 0;
+          if ((gx * kx) ** 2 + (gy * ky) ** 2 > limit * limit) continue;
           for (const idx of bucket) {
             const e = this.edgeList[idx];
-            const ca = this.coords.get(e.a);
-            const cb = this.coords.get(e.b);
-            if (!ca || !cb) continue;
-            const near = nearestPointOnLine(p, [ca, cb]);
-            if (near.dist <= maxM && near.dist < (best?.dist ?? Infinity)) {
-              best = {
-                coord: near.coord,
-                dist: near.dist,
-                a: e.a,
-                b: e.b,
-                aCoord: ca,
-                bCoord: cb,
-              };
+            const ax = e.ca[0], ay = e.ca[1], bx = e.cb[0], by = e.cb[1];
+            const ex = bx - ax, ey = by - ay;
+            const len2 = ex * ex + ey * ey;
+            const t = len2 < 1e-18 ? 0
+              : Math.max(0, Math.min(1, ((px - ax) * ex + (py - ay) * ey) / len2));
+            const qx = ax + t * ex, qy = ay + t * ey;
+            const approx = Math.hypot((qx - px) * kx, (qy - py) * ky);
+            if (approx > Math.min(maxM, bestDist) * PRUNE_SLACK + PRUNE_SLACK_M) continue;
+            const dist = haversine(p, [qx, qy]);
+            if (dist <= maxM && dist < bestDist) {
+              bestDist = dist;
+              bestEdge = e;
+              bestX = qx;
+              bestY = qy;
             }
           }
         }
       }
     }
+    if (bestEdge) {
+      best = {
+        coord: [bestX, bestY],
+        dist: bestDist,
+        a: bestEdge.a,
+        b: bestEdge.b,
+        aCoord: bestEdge.ca,
+        bCoord: bestEdge.cb,
+      };
+    }
     return best;
+  }
+
+  /** Changes whenever the graph does; use it to invalidate derived caches. */
+  revision(): number {
+    return this.rev;
   }
 
   edgeCount(): number {
@@ -338,7 +380,7 @@ export class TramGraph {
     const cb = this.coords.get(b);
     if (!ca || !cb) return;
     const idx = this.edgeList.length;
-    this.edgeList.push({ a, b, wayId });
+    this.edgeList.push({ a, b, wayId, ca, cb });
     for (const key of coverCells(ca, cb)) {
       const bucket = this.grid.get(key);
       if (bucket) bucket.push(idx);
@@ -374,14 +416,18 @@ function keyOf(c: Coord): string {
   return `${c[0].toFixed(7)},${c[1].toFixed(7)}`;
 }
 
-function coverCells(a: Coord, b: Coord): string[] {
+function cellKey(x: number, y: number): number {
+  return (x + 65_536) * 131_072 + (y + 65_536);
+}
+
+function coverCells(a: Coord, b: Coord): number[] {
   const x0 = Math.floor(a[0] / CELL);
   const y0 = Math.floor(a[1] / CELL);
   const x1 = Math.floor(b[0] / CELL);
   const y1 = Math.floor(b[1] / CELL);
-  const keys: string[] = [];
+  const keys: number[] = [];
   for (let x = Math.min(x0, x1); x <= Math.max(x0, x1); x++) {
-    for (let y = Math.min(y0, y1); y <= Math.max(y0, y1); y++) keys.push(`${x},${y}`);
+    for (let y = Math.min(y0, y1); y <= Math.max(y0, y1); y++) keys.push(cellKey(x, y));
   }
   return keys;
 }

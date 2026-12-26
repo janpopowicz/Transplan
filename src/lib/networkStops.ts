@@ -12,13 +12,25 @@ export interface NetworkStopMarker {
   direction: number | null;
 }
 
+// Clustering the whole catalogue is costly; the stops array is immutable state,
+// so the grouping only changes when its reference does (not on every zoom).
+const groupCache = new WeakMap<Stop[], Map<string, Stop[]>>();
+
+function stopGroups(stops: Stop[]): Map<string, Stop[]> {
+  let groupByStop = groupCache.get(stops);
+  if (groupByStop) return groupByStop;
+  const groups = clusterStops([...stops].sort((a, b) => a.id.localeCompare(b.id)), STOP_GROUP_METERS);
+  groupByStop = new Map<string, Stop[]>();
+  for (const group of groups) for (const stop of group) groupByStop.set(stop.id, group);
+  groupCache.set(stops, groupByStop);
+  return groupByStop;
+}
+
 /** Project a group's centroid onto each service that actually calls there. */
 export function buildNetworkStopMarkers(
   lines: TransitLine[], stops: Stop[], render: RenderSegment[],
 ): NetworkStopMarker[] {
-  const groups = clusterStops([...stops].sort((a, b) => a.id.localeCompare(b.id)), STOP_GROUP_METERS);
-  const groupByStop = new Map<string, Stop[]>();
-  for (const group of groups) for (const stop of group) groupByStop.set(stop.id, group);
+  const groupByStop = stopGroups(stops);
   const incident = new Map<string, RenderSegment[]>();
   for (const segment of render) for (const id of [segment.fromGroupId, segment.toGroupId]) {
     if (!id) continue;

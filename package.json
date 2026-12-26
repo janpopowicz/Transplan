@@ -5,7 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node scripts/build-server.mjs",
+    "freeze:quality": "node scripts/freeze-quality.mjs",
+    "test:frozen": "node tests/frozen-quality.mjs",
+    "backup": "node scripts/backup.mjs",
+    "monitor": "node scripts/monitor.mjs",
+    "release:pack": "mkdir -p releases && tar -czf releases/transplan.tar.gz dist dist-server/index.mjs deploy package.json package-lock.json .nvmrc server/networkStorage.mjs server/security.mjs scripts/backup.mjs scripts/monitor.mjs",
+    "verify": "npm test && npm run build && npm run test:production && npm run test:map-browser",
+    "build": "node scripts/freeze-quality.mjs --check-build && tsc --noEmit && vite build && node scripts/build-server.mjs",
     "start": "node dist-server/index.mjs",
     "preview": "vite preview",
     "test": "node tests/run.mjs",
@@ -15,9 +21,12 @@
     "export:quality-places": "node scripts/export-quality-places.mjs",
     "benchmark:quality": "node scripts/benchmark-quality.mjs",
     "benchmark:quality-city": "node scripts/benchmark-quality-city.mjs",
-    "build:routing-kernel": "node scripts/build-mean-routing.mjs"
+    "build:routing-kernel": "node scripts/build-mean-routing.mjs",
+    "import:osm": "node scripts/import-osm.mjs",
+    "baseline:quality": "node scripts/compute-quality-baseline.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/manrope": "^5.3.2",
     "lz-string": "^1.5.0",
     "maplibre-gl": "^6.16.0",
     "nanoid": "^5.1.5",

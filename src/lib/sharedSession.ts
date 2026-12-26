@@ -1,10 +1,11 @@
 import { create } from "zustand";
+import { readDraft } from "./recovery";
 import { decodeStoredState } from "./storageCodec";
 import { createProjectSnapshotReader, projectSnapshot, useStore } from "../store";
 import { SyncCheckpointWriter } from "./syncCheckpoint";
 import { parseProposal, type Proposal } from "./proposal";
 import { equal, NetworkSync, type SyncStatus } from "./networkSync";
-import { browserAccess, changeNetworkAccess, createNetwork, fetchNetwork, networkLinks, rememberAccess, type SharedAccess, type SharedDocument } from "./sharing";
+import { deleteNetwork, browserAccess, changeNetworkAccess, createNetwork, fetchNetwork, networkLinks, rememberAccess, type SharedAccess, type SharedDocument } from "./sharing";
 
 export const useSharedSession = create<{ access: SharedAccess | null; status: SyncStatus }>(() => ({
   access: null, status: { message: "Łączę…", pending: false, conflict: false },
@@ -35,7 +36,7 @@ function key(access: SharedAccess): string {
   }
   return `transplan-sync:${access.id}:${checkpointId}`;
 }
-function checkpoint(access: SharedAccess): { base: SharedDocument; local: Proposal } | null {
+async function checkpoint(access: SharedAccess): Promise<{ base: SharedDocument; local: Proposal } | null> {
   if (!access.writeToken) return null;
   try {
     // Migrate legacy recovery keys once, then remove the embedded secret from storage keys.
@@ -43,7 +44,11 @@ function checkpoint(access: SharedAccess): { base: SharedDocument; local: Propos
     const legacy = localStorage.getItem(legacyKey);
     if (legacy && !localStorage.getItem(currentKey)) localStorage.setItem(currentKey, legacy);
     if (legacy) localStorage.removeItem(legacyKey);
-    const saved = decodeStoredState(localStorage.getItem(key(access)) || "null") as { base: SharedDocument; local: Proposal };
+  } catch { /* IndexedDB may still be available. */ }
+  try {
+    let stored;
+    try { stored = localStorage.getItem(key(access)); } catch { /* use the second copy */ }
+    const saved = decodeStoredState(stored || await readDraft(key(access)) || "null") as { base: SharedDocument; local: Proposal };
     if (!saved || !Number.isSafeInteger(saved.base.revision) || saved.base.revision < 1) return null;
     return { base: { ...saved.base, proposal: parseProposal(saved.base.proposal) }, local: parseProposal(saved.local) };
   } catch { return null; }
@@ -61,10 +66,10 @@ function connect(access: SharedAccess, document: SharedDocument, local = documen
     busy: () => useStore.getState().routing,
     status: (status) => {
       const previous = useSharedSession.getState().status;
-      if (previous.message !== status.message || previous.pending !== status.pending || previous.conflict !== status.conflict)
+      if (previous.paused !== status.paused || previous.message !== status.message || previous.pending !== status.pending || previous.conflict !== status.conflict)
         useSharedSession.setState({ status });
     },
-    checkpoint: (base, proposal) => writer?.schedule(base, proposal),
+    checkpoint: (base, proposal, synced) => writer?.schedule(base, proposal, synced),
   });
   sync.checkpoint();
   useSharedSession.setState({ access, status: { message: "Łączę…", pending: sync.pending, conflict: false } });
@@ -76,7 +81,7 @@ export function openSharedNetwork(): Promise<void> {
     const access = browserAccess();
     if (!access) return;
     rememberAccess(access);
-    const saved = checkpoint(access);
+    const saved = await checkpoint(access);
     let remote: SharedDocument;
     try { remote = await fetchNetwork(access.id); }
     catch (error) {
@@ -107,7 +112,7 @@ export function startSharedSync(): () => void {
   const writer = checkpointWriter;
   if (!controller) return () => {};
   void controller.tick();
-  const timer = window.setInterval(() => { void controller.tick(); }, 1000);
+  const timer = window.setInterval(() => { void controller.tick(true); }, 1000);
   const unsubscribe = useStore.subscribe((state, prev) => {
     if (state.lines !== prev.lines || state.stops !== prev.stops || state.tracks !== prev.tracks
       || state.constructionOverrides !== prev.constructionOverrides) controller.checkpoint();
@@ -118,17 +123,35 @@ export function startSharedSync(): () => void {
     if (controller.pending) { event.preventDefault(); event.returnValue = ""; }
   };
   const wake = () => { void controller.tick(); };
+  const visible = () => { if (!document.hidden) wake(); };
+  document.addEventListener("visibilitychange", visible);
   const pageHide = () => { controller.checkpoint(); writer?.flush(); };
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("online", wake);
   window.addEventListener("pagehide", pageHide);
   return () => {
+    document.removeEventListener("visibilitychange", visible);
     clearInterval(timer); unsubscribe(); writer?.flush();
     window.removeEventListener("beforeunload", beforeUnload); window.removeEventListener("online", wake);
     window.removeEventListener("pagehide", pageHide);
   };
 }
+export function resumeSync() { void sync?.resume(); }
 export function resolveSharedConflict(prefer: "local" | "remote") { sync?.resolve(prefer); }
+export async function deleteSharedNetwork() {
+  const access = useSharedSession.getState().access;
+  if (!access || sync?.pending) throw new Error("Poczekaj na zapis lub wyeksportuj zmiany.");
+  useStore.setState({ access: "read" });
+  try {
+    await deleteNetwork(access);
+    sync?.dispose();
+    rememberAccess({ id: access.id, writeToken: null });
+    window.location.replace("/");
+  } catch (error) {
+    useStore.setState({ access: access.writeToken ? "write" : "read" });
+    throw error;
+  }
+}
 export async function manageSharedAccess(action: "rotate" | "revoke") {
   const previous = useSharedSession.getState().access;
   if (!previous) throw new Error("Najpierw udostępnij sieć.");

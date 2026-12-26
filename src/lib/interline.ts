@@ -59,6 +59,12 @@ interface LaneCache {
 
 let cache: LaneCache | null = null;
 
+/** Traced pieces per line object: an edit replaces only the edited line, so the
+ * other (possibly hundreds of imported) lines are not re-traced on the graph. */
+const lineCache = new WeakMap<TransitLine, {
+  stops: Stop[] | undefined; roadN: number; tramN: number; pieces: Prepared[];
+}>();
+
 export function buildRenderSegments(
   lines: TransitLine[],
   opts?: { collapseDirections?: boolean; stops?: Stop[]; metersPerPx?: number },
@@ -79,8 +85,8 @@ export function buildRenderSegments(
 }
 
 function prepare(lines: TransitLine[], stops: Stop[] | undefined): LaneCache {
-  const roadN = roadGraph.edgeCount();
-  const tramN = tramGraph.edgeCount();
+  const roadN = roadGraph.revision();
+  const tramN = tramGraph.revision();
   if (
     cache &&
     cache.lines === lines &&
@@ -91,11 +97,18 @@ function prepare(lines: TransitLine[], stops: Stop[] | undefined): LaneCache {
     return cache;
   }
 
-  const stopById = new Map((stops ?? []).map((s) => [s.id, s]));
+  let stopById: Map<string, Stop> | null = null;
   const pieces: Prepared[] = [];
 
   for (const line of lines) {
     if (!line.visible) continue;
+    const cached = lineCache.get(line);
+    if (cached && cached.stops === stops && cached.roadN === roadN && cached.tramN === tramN) {
+      pieces.push(...cached.pieces);
+      continue;
+    }
+    stopById ??= new Map((stops ?? []).map((s) => [s.id, s]));
+    const own: Prepared[] = [];
     const width = lineStrokeWidth(line);
     const graph = line.mode === "tram" ? tramGraph : roadGraph;
     for (const seg of line.segments) {
@@ -104,7 +117,7 @@ function prepare(lines: TransitLine[], stops: Stop[] | undefined): LaneCache {
       const geom = densifyLine(clipped, OFFSET_SAMPLE_M);
       const runs = graph.isEmpty() ? [] : graph.tracePolyline(geom);
       const strokeId = `${line.id}:${seg.direction}`;
-      pieces.push({
+      own.push({
         segId: seg.id,
         lineId: line.id,
         strokeId,
@@ -117,6 +130,8 @@ function prepare(lines: TransitLine[], stops: Stop[] | undefined): LaneCache {
         runs,
       });
     }
+    lineCache.set(line, { stops, roadN, tramN, pieces: own });
+    pieces.push(...own);
   }
 
   const lanes = assignLanes(pieces);

@@ -16,12 +16,16 @@ function bearer(req) {
   if (!UUID.test(token)) throw badRequest(403);
   return token;
 }
-export function createNetworkHandler({ dataDir = resolve(process.env.TRANSPLAN_DATA_DIR || "data/networks"),
+export function configuredStorage({ guard = process.env.TRANSPLAN_STORAGE_GUARD === "1", usage, dataDir = resolve(process.env.TRANSPLAN_DATA_DIR || "data/networks"),
   maxNetworks = integerSetting("TRANSPLAN_MAX_NETWORKS", 1000, 100000),
   maxStorageBytes = integerSetting("TRANSPLAN_MAX_STORAGE_BYTES", 1024 * 1024 * 1024, 1024 ** 4),
   retainedRevisions = integerSetting("TRANSPLAN_RETAINED_REVISIONS", 5, 100), now = Date.now } = {}) {
   if (![maxNetworks, maxStorageBytes, retainedRevisions].every((v) => Number.isSafeInteger(v) && v >= 1)) throw new Error("Invalid storage limits");
-  const storage = networkStorage({ dataDir, maxNetworks, maxStorageBytes, retainedRevisions });
+  return networkStorage({ dataDir, maxNetworks, maxStorageBytes, retainedRevisions, guard, usage, now });
+}
+
+export function createNetworkHandler(options = {}) {
+  const { now = Date.now, storage = configuredStorage(options) } = options;
   const creations = rateLimit({ perClient: 10, global: 60, now });
   const writes = rateLimit({ perClient: 120, global: 600, now });
   const reads = rateLimit({ perClient: 600, global: 6000, now });
@@ -74,7 +78,7 @@ export function createNetworkHandler({ dataDir = resolve(process.env.TRANSPLAN_D
       await authorize();
       const input = exactObject(await readJson(req, accessRoute ? 128 : MAX_PROPOSAL_BYTES), accessRoute ? ["action"] : ["proposal", "revision"]);
       let value;
-      if (accessRoute) { if (!["rotate", "revoke"].includes(input.action)) throw badRequest(); }
+      if (accessRoute) { if (!["rotate", "revoke", "delete"].includes(input.action)) throw badRequest(); }
       else {
         if (!Number.isSafeInteger(input.revision) || input.revision < 1) throw badRequest();
         value = proposal(input.proposal);
@@ -83,6 +87,11 @@ export function createNetworkHandler({ dataDir = resolve(process.env.TRANSPLAN_D
         // Prevent racing a save against token revocation in another process.
         const access = await authorize();
         if (accessRoute) {
+          if (input.action === "delete") {
+            if (!matches(token, access.ownerHash)) throw badRequest(403);
+            await storage.remove(id, tx);
+            return send(204);
+          }
           const writeToken = input.action === "rotate" ? randomUUID() : null;
           const ownerToken = access.ownerHash === undefined ? randomUUID() : undefined;
           const next = { ownerHash: ownerToken ? hash(ownerToken).toString("hex") : access.ownerHash,

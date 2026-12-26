@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { PERIODS, type PeriodId } from "../constants";
 import { useStore } from "../store";
-import { compatibleHeadways, coordinationEdges, coordinationMembers, coordinationPlan, findSharedSections, nextDeparture } from "../lib/timetable";
+import { compatibleHeadways, coordinationEdges, coordinationMembers, coordinationPlan, findSharedSections, runDepartures } from "../lib/timetable";
 import type { TransitLine } from "../types";
 
 export function CoordinationPanel({ line }: { line: TransitLine }) {
@@ -23,7 +23,9 @@ export function CoordinationPanel({ line }: { line: TransitLine }) {
       Równe takty lub ich wielokrotności pozwalają przeplatać odjazdy.</p>
     {members.length > 1 && <><div className="coordination-members">{members.map((m) => <span className="badge" key={m.id}
       style={{ background: m.color }}>{m.number}</span>)}</div>
-      <p className="muted">Zmiana przesunięcia w sekcji taktów przesuwa wszystkie te linie razem.</p></>}
+      <p className="muted">{line.gtfsSchedule
+        ? "Podgląd odczytuje odstępy z zapisanych godzin odjazdów."
+        : "Zmiana przesunięcia w sekcji taktów przesuwa wszystkie te linie razem."}</p></>}
     {partners.map((other) => {
       const sections = findSharedSections([line, other]);
       return <div className="coordination-pair" key={other.id}>
@@ -57,18 +59,19 @@ function CoordinationPreview({ lines, line, partners, period }: { lines: Transit
   const format = (n: number) => Number(n.toFixed(2)).toString().replace(".", ",");
   return <>{partners.map((other) => {
     const ta = line.takt[period], tb = other.takt[period];
+    const fixed = !!line.gtfsSchedule && !!other.gtfsSchedule;
+    const active = (id: string) => plan.runs.some((run) => run.lineId === id);
     const issue = plan.issues.find((i) => (i.a === line.id && i.b === other.id) || (i.b === line.id && i.a === other.id));
     return <div key={other.id}><strong>{line.number} ↔ {other.number}</strong>
-      {ta == null || tb == null ? <p className="muted">Jedna z linii nie kursuje w tej porze.</p>
-        : !compatibleHeadways(ta, tb) ? <p className="muted">Takty nie są swoimi wielokrotnościami — w tej porze bez koordynacji.</p>
+      {!active(line.id) || !active(other.id) ? <p className="muted">Jedna z linii nie kursuje w tej porze.</p>
+        : !fixed && ta != null && tb != null && !compatibleHeadways(ta, tb) ? <p className="muted">Takty nie są swoimi wielokrotnościami — w tej porze bez koordynacji.</p>
         : <>{issue?.kind === "conflict" && <p className="err">Relacje w tej sieci są sprzeczne. Przeplot jest przybliżony.</p>}
           {findSharedSections([line, other]).map((section, i) => {
             const departures: number[] = [];
             section.runs.forEach((route, index) => {
               const run = plan.runs.find((r) => r.lineId === route.lineId && r.direction === route.direction && r.stops.join("\0") === route.stops.join("\0"));
               if (!run) return;
-              const phase = run.phase + run.elapsed[section.starts[index]];
-              for (let t = nextDeparture(0, phase, run.headway); t <= 120 + run.headway; t += run.headway) departures.push(t);
+              departures.push(...runDepartures(run, 0, 120 + run.headway + 1e-6, section.starts[index]));
             });
             departures.sort((a, b) => a - b);
             const gaps = departures.slice(1).flatMap((t, index) => departures[index] < 120 ? [t - departures[index]] : []);

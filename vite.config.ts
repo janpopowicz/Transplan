@@ -1,4 +1,5 @@
-import { defineConfig } from "vite";
+import { existsSync } from "node:fs";
+import { defineConfig, type Connect } from "vite";
 import react from "@vitejs/plugin-react";
 import { createGeocodeHandler } from "./server/geocode.mjs";
 import { createNetworkHandler } from "./server/networks.mjs";
@@ -13,19 +14,32 @@ const devHeaders = { ...securityHeaders, "Content-Security-Policy": securityHead
 function analysisHandlers() {
   const source = createOverpassSource();
   const gtfsSource = createGtfsSource();
-  return [createGtfsHandler({ source: gtfsSource }), createOverpassHandler({ source }), createNetworkQualityHandler({ source, gtfsSource })];
+  const reference = "data/reference/walking.json.gz";
+  const frozenFile = process.env.TRANSPLAN_FROZEN_WALKING ?? (existsSync(reference) ? reference : "");
+  return [createGtfsHandler({ source: gtfsSource }), createOverpassHandler({ source }), createNetworkQualityHandler({ source, frozenFile })];
 }
 
+// Shared links from previous releases still open the editor directly.
+const routeShared: Connect.NextHandleFunction = (req, _res, next) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (["/", "/index.html"].includes(url.pathname) && url.searchParams.has("network"))
+    req.url = "/edytor.html" + url.search;
+  next();
+};
+
 export default defineConfig({
+  build: { rollupOptions: { input: ["index.html", "edytor.html"] } },
   plugins: [react(), {
     name: "transplan-networks",
     configureServer(server) {
       server.middlewares.use((_req, res, next) => { for (const [key, value] of Object.entries(devHeaders)) res.setHeader(key, value); next(); });
+      server.middlewares.use(routeShared);
       server.middlewares.use(createGeocodeHandler());
       for (const handler of analysisHandlers()) server.middlewares.use(handler);
       server.middlewares.use(createNetworkHandler());
     },
     configurePreviewServer(server) {
+      server.middlewares.use(routeShared);
       server.middlewares.use(createGeocodeHandler());
       for (const handler of analysisHandlers()) server.middlewares.use(handler);
       server.middlewares.use(createNetworkHandler());

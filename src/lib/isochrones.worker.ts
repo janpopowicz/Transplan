@@ -35,7 +35,7 @@ self.onmessage = async (event: MessageEvent<IsochroneJob | JourneyJob>) => {
     if (cacheKey !== key) { cacheKey = key; results.clear(); }
     const cached = results.get(scenario);
     if (cached) { self.postMessage({ id, result: cached } satisfies IsochroneReply); return; }
-    self.postMessage({ id, progress: "Symuluję odjazdy, przesiadki i 120 momentów startu w ciągu godziny…" } satisfies IsochroneReply);
+    self.postMessage({ id, progress: "Symuluję odjazdy, przesiadki i 60 momentów startu w ciągu godziny (co minutę)…" } satisfies IsochroneReply);
     const result = calculateIsochrones({ ...request, network });
     results.set(scenario, result);
     self.postMessage({ id, result } satisfies IsochroneReply);

@@ -1,10 +1,12 @@
 import type { PeriodId } from "../constants";
 import type { Coord, Stop, TransitLine } from "../types";
 import type { WalkingEdge, WalkingNetwork } from "./walkingNetwork";
-import { buildTimetable, nextDeparture, type TimetableRun } from "./timetable";
+import { buildTimetable, listDeparture, nextDeparture, type TimetableRun } from "./timetable";
 
 export const WALK_METERS_PER_MIN = 80;
-export type Edge = { to: number; minutes: number; headway?: number; phase?: number; transit?: boolean; kind?: "board" | "ride" | "alight"; run?: number; index?: number };
+/** A boarding edge waits for the next departure: by takt (headway, phase) or,
+ * with `schedule`, the next real departure in that list shifted by `phase`. */
+export type Edge = { to: number; minutes: number; headway?: number; phase?: number; schedule?: number[]; transit?: boolean; kind?: "board" | "ride" | "alight"; run?: number; index?: number };
 export type AccessibilityScenario = "mean" | "p90" | "best" | "worst";
 export interface AccessibilityRequest {
   origin: Coord;
@@ -32,8 +34,24 @@ interface PreparedWalkingGraph {
   destinations: Uint32Array;
   minutes: Float64Array;
   cells: Map<string, number[]>;
+  /** 1 for edges of a large connected component, see majorEdges. */
+  major: Uint8Array;
 }
 const preparedGraphs = new WeakMap<WalkingNetwork, PreparedWalkingGraph>();
+
+/** Edges of the large connected walking components (at least half the size of
+ * the largest one). OSM has thousands of tiny islands — footways inside a mall,
+ * a stadium or a school yard — that touch nothing else. A point snapped onto one
+ * of them reaches almost nothing, so attaching prefers a large component. */
+function majorEdges(network: WalkingNetwork) {
+  const parent = Int32Array.from({ length: network.coords.length }, (_, i) => i);
+  const find = (x: number) => { while (parent[x] !== x) x = parent[x] = parent[parent[x]]; return x; };
+  for (const edge of network.edges) { const a = find(edge.from), b = find(edge.to); if (a !== b) parent[a] = b; }
+  const size = new Int32Array(parent.length);
+  let largest = 0;
+  for (let i = 0; i < parent.length; i++) largest = Math.max(largest, ++size[find(i)]);
+  return Uint8Array.from(network.edges, (edge) => size[find(edge.from)] * 2 >= largest ? 1 : 0);
+}
 const CELL = 200;
 
 /** The walking topology and spatial index do not depend on the chosen origin. */
@@ -69,7 +87,7 @@ export function prepareWalkingGraph(network: WalkingNetwork): PreparedWalkingGra
       }
     }
   }
-  const prepared = { project, xy, offsets, destinations, minutes, cells };
+  const prepared = { project, xy, offsets, destinations, minutes, cells, major: majorEdges(network) };
   preparedGraphs.set(network, prepared);
   return prepared;
 }
@@ -96,7 +114,8 @@ export function buildAccessibilityGraph({ origin, stops, lines, period, network 
   const splits = new Map<number, { t: number; node: number }[]>();
   const attach = (coord: Coord, maxMeters: number) => {
     const p = project.toXY(coord), cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL);
-    let best: { edge: number; t: number; distance: number; point: Coord } | undefined;
+    // Nearest edge of a large component; a small island only when nothing else is in range.
+    let best: { edge: number; t: number; distance: number; point: Coord } | undefined, island = best;
     const checked = new Set<number>();
     const radius = Math.ceil(maxMeters / CELL);
     for (let x = cx - radius; x <= cx + radius; x++) for (let y = cy - radius; y <= cy + radius; y++) {
@@ -108,9 +127,12 @@ export function buildAccessibilityGraph({ origin, stops, lines, period, network 
         const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
         const point: Coord = [a[0] + t * dx, a[1] + t * dy];
         const distance = Math.hypot(p[0] - point[0], p[1] - point[1]);
-        if (distance <= maxMeters && distance < (best?.distance ?? Infinity)) best = { edge: index, t, distance, point };
+        if (distance > maxMeters) continue;
+        if (prepared.major[index]) { if (distance < (best?.distance ?? Infinity)) best = { edge: index, t, distance, point }; }
+        else if (distance < (island?.distance ?? Infinity)) island = { edge: index, t, distance, point };
       }
     }
+    best ??= island;
     if (!best) return null;
     const edge = network.edges[best.edge];
     let node: number;
@@ -154,15 +176,16 @@ export function buildAccessibilityGraph({ origin, stops, lines, period, network 
   // Include every run, including service from earlier/later timetable periods.
   for (const run of runs) for (const id of run.stops) groundNode(id);
   const activeLines = new Set(runs.map((run) => run.lineId)).size;
-  const boardings: { from: number; to: number; phase: number; headway: number }[] = [];
+  const boardings: { from: number; to: number; phase: number; headway: number; schedule?: number[] }[] = [];
   for (const [runIndex, run] of runs.entries()) {
     const onboard = run.stops.map((id, i) => {
       const location = stopById.get(id);
       const ride = addNode(location ? [location.lon, location.lat] : undefined), stop = ground.get(id);
       if (stop !== undefined) {
-        const phase = run.phase + run.elapsed[i];
-        connect(stop, ride, 0, { headway: run.headway, phase, transit: true, kind: "board", run: runIndex, index: i });
-        boardings.push({ from: stop, to: ride, phase, headway: run.headway });
+        // Scheduled runs: phase is the travel time from the first stop.
+        const phase = run.schedule ? run.elapsed[i] : run.phase + run.elapsed[i], schedule = run.schedule;
+        connect(stop, ride, 0, { headway: run.headway, phase, schedule, transit: true, kind: "board", run: runIndex, index: i });
+        boardings.push({ from: stop, to: ride, phase, headway: run.headway, schedule });
         connect(ride, stop, 0, { transit: true, kind: "alight", run: runIndex, index: i });
       }
       return ride;
@@ -228,27 +251,28 @@ function searchAccessibility(request: AccessibilityRequest, graph: ReturnType<ty
       for (const edge of extra.get(current.to) ?? []) {
         if (walkingOnly && edge.transit) continue;
         const time = edge.headway === undefined ? current.minutes + edge.minutes
-          : nextDeparture(current.minutes, edge.phase!, edge.headway);
+          : edge.schedule ? listDeparture(edge.schedule, edge.phase!, current.minutes) : nextDeparture(current.minutes, edge.phase!, edge.headway);
         relax(edge.to, time);
       }
     }
   }
   walkOnly[start.node] = start.minutes; heap.push(start.node, start.minutes);
   search(walkOnly, 0, true);
-  // With no usable boarding, all 120 observations are exactly the walking time.
-  const sampleCount = departureMinute === undefined && boardings.some((b) => Number.isFinite(walkOnly[b.from])) ? 120 : 1;
+  // With no usable boarding, all 60 observations are exactly the walking time.
+  const sampleCount = departureMinute === undefined && boardings.some((b) => Number.isFinite(walkOnly[b.from])) ? 60 : 1;
   const times = new Float64Array(nodeCount).fill(scenario === "best" ? Infinity : 0);
-  // Exact nearest-rank P90 needs only the largest 13 of 120 observations.
-  // This avoids retaining 120 full city graphs in worker memory.
+  // Exact nearest-rank P90 needs only the largest 7 of 60 observations.
+  // This avoids retaining 60 full city graphs in worker memory.
   const tailSize = sampleCount - Math.ceil(0.9 * sampleCount) + 1;
   const tail = scenario === "p90" ? new Float64Array(nodeCount * tailSize).fill(-Infinity) : null;
   for (let sample = sampleCount - 1; sample >= 0; sample--) {
-    const departure = departureMinute ?? (sample + 0.5) * 0.5;
+    const departure = departureMinute ?? sample + 0.5;
     // Earlier starts can wait for every journey available to later starts.
     // Keep those valid absolute arrivals and only propagate improvements.
     for (const boarding of boardings) {
       if (!Number.isFinite(walkOnly[boarding.from])) continue;
-      const time = nextDeparture(departure + walkOnly[boarding.from], boarding.phase, boarding.headway);
+      const time = boarding.schedule ? listDeparture(boarding.schedule, boarding.phase, departure + walkOnly[boarding.from])
+        : nextDeparture(departure + walkOnly[boarding.from], boarding.phase, boarding.headway);
       if (time < arrivals[boarding.to] - 1e-9) { arrivals[boarding.to] = time; heap.push(boarding.to, time); }
     }
     search(arrivals, departure, false);

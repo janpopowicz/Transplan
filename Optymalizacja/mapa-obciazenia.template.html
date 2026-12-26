@@ -1,0 +1,172 @@
+<section id="krakow-tram-capacity">
+  <style>
+    #krakow-tram-capacity { display:grid; gap:calc(var(--font-size-base, 14px) * .65); color:var(--foreground); }
+    #krakow-tram-capacity h2 { margin:0; }
+    #krakow-tram-capacity .tools, #krakow-tram-capacity .legend { display:flex; flex-wrap:wrap; align-items:center; gap:0.75rem; }
+    #krakow-tram-capacity label { display:flex; gap:.45rem; align-items:center; }
+    #krakow-tram-capacity .view { display:block; width:100%; aspect-ratio:1.55; max-height:620px; background:var(--muted); }
+    #krakow-tram-capacity .legend { color:var(--foreground); }
+    #krakow-tram-capacity .legend span { display:inline-flex; align-items:center; gap:.3rem; white-space:nowrap; }
+    #krakow-tram-capacity .key { width:15px; height:0; border-top:3px solid currentColor; }
+    #krakow-tram-capacity .key.missing { border-top-style:dashed; }
+    #krakow-tram-capacity .current { margin:0; display:block; min-height:2.6em; }
+  </style>
+  <h2>Obciążenie torów tramwajowych w Krakowie</h2>
+  <div class="tools">
+    <label for="krakow-tram-period">Szczyt
+      <select class="form-select" id="krakow-tram-period">
+        <option value="0">Rano 6:00–9:00</option>
+        <option value="1">Po południu 14:00–18:30</option>
+      </select>
+    </label>
+    <label for="krakow-tram-frame">Widok
+      <select class="form-select" id="krakow-tram-frame">
+        <option value="0">Cała sieć</option>
+        <option value="1">Centrum</option>
+      </select>
+    </label>
+  </div>
+  <canvas class="view" role="img" aria-label="Tory tramwajowe pokolorowane według maksymalnej liczby przejazdów w ciągu godziny w kierunku. Kliknij odcinek, by poznać obciążenie i linie."></canvas>
+  <div class="legend text-small">
+    <span><i class="key" data-color="0"></i>0</span>
+    <span><i class="key" data-color="1"></i>1–29</span>
+    <span><i class="key" data-color="2"></i>30–39</span>
+    <span><i class="key" data-color="3"></i>40–44</span>
+    <span><i class="key" data-color="4"></i>45 i więcej</span>
+    <span><i class="key missing" data-color="5"></i>niepewne przypisanie</span>
+    <span>Tramwaje/h w kierunku · © OpenStreetMap</span>
+  </div>
+  <output class="current text-small" aria-live="polite"></output>
+  <script type="application/json" class="map-data">__KRAKOW_MAP_DATA__</script>
+</section>
+<script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+<script>
+(() => {
+  const root = document.getElementById('krakow-tram-capacity');
+  const data = JSON.parse(root.querySelector('.map-data').textContent);
+  const canvas = root.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const period = root.querySelector('#krakow-tram-period');
+  const frame = root.querySelector('#krakow-tram-frame');
+  const details = root.querySelector('output');
+  let selected = -1, shape = [], dpr = 1, width = 0, height = 0;
+  const token = (name, fallback) => getComputedStyle(root).getPropertyValue(name).trim() || fallback;
+  const palette = () => [
+    token('--muted-foreground','#657680'),
+    token('--blue','#2366b1'),
+    token('--purple','#835ac5'),
+    token('--orange','#bd5718'),
+    token('--red','#d52e39'),
+    token('--foreground','#11222c'),
+  ];
+  const colorIndex = value => value === null ? 5 : value === 0 ? 0 : value < 30 ? 1 : value < 40 ? 2 : value <= 44 ? 3 : 4;
+  const peakIndex = () => Number(period.value);
+  const decode = points => points.map(([x,y])=>[x/100000,y/100000]);
+  const labels = data.labels.map(([name,point])=>[name,decode([point])[0]]);
+  const roads = data.roads.map(decode);
+  const tracks = data.tracks.map(([coordinates,am,pm,lines,uncertain])=>[decode(coordinates),am,pm,lines,uncertain]);
+  const fitted = (extent) => {
+    const inset = 20;
+    if (window.d3?.geoMercator) {
+      const outer = {type:'MultiPoint',coordinates:extent};
+      return window.d3.geoMercator().fitExtent([[inset,inset],[width-inset,height-inset]],outer);
+    }
+    const rad = Math.PI/180;
+    const r = ([lon,lat]) => [lon*rad,-Math.log(Math.tan((90+lat)*rad/2))];
+    const [a,b] = extent.map(r);
+    const size = Math.min((width-2*inset)/Math.abs(b[0]-a[0]),(height-2*inset)/Math.abs(b[1]-a[1]));
+    return c => {
+      const [x,y]=r(c);
+      return [width/2+(x-(a[0]+b[0])/2)*size,height/2+(y-(a[1]+b[1])/2)*size];
+    };
+  };
+  function stroke(points) {
+    ctx.beginPath();
+    points.forEach(([x,y],i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+    ctx.stroke();
+  }
+  function gap(px,py,a,b) {
+    const dx=b[0]-a[0],dy=b[1]-a[1], scale=dx*dx+dy*dy;
+    const t=scale ? Math.min(1,Math.max(0,((px-a[0])*dx+(py-a[1])*dy)/scale)) : 0;
+    return Math.hypot(px-a[0]-t*dx,py-a[1]-t*dy);
+  }
+  function render() {
+    const bounds=canvas.getBoundingClientRect();
+    width=bounds.width;height=bounds.height;dpr=window.devicePixelRatio||1;
+    if(width<60||height<60)return;
+    canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    const p = fitted(Number(frame.value) ? [[19.908,50.039],[19.981,50.085]] : data.extent);
+    const candidates=palette(), peak=peakIndex();
+    const colors=[...root.querySelectorAll('[data-color]')].map(node=>{
+      node.style.color=candidates[Number(node.dataset.color)];
+      return getComputedStyle(node).color;
+    });
+    ctx.lineCap='round';ctx.lineJoin='round';
+    const foreground = getComputedStyle(root).color;
+    const background = getComputedStyle(canvas).backgroundColor;
+    ctx.strokeStyle=colors[0];ctx.lineWidth=.8;ctx.globalAlpha=.32;
+    for(const road of roads) stroke(road.map(p));
+    ctx.globalAlpha=1;
+    shape=tracks.map(([points])=>points.map(p));
+    const values=tracks.map(row=>row[4] ? null : Math.max(...row[peak+1]));
+    for(const group of [0,1,2,3,4,5]) {
+      ctx.strokeStyle=colors[group];ctx.lineWidth=[1,2.4,3.2,4.6,5.2,2][group];
+      ctx.globalAlpha=group===0?.34:1;ctx.setLineDash(group===5?[3,2]:[]);
+      shape.forEach((line,i)=>{if(colorIndex(values[i])===group)stroke(line);});
+    }
+    ctx.globalAlpha=1;ctx.setLineDash([]);
+    if(selected>=0) {
+      const path=shape[selected];
+      ctx.strokeStyle=foreground;ctx.lineWidth=7;stroke(path);
+      ctx.strokeStyle=colors[colorIndex(values[selected])];ctx.lineWidth=4;stroke(path);
+      const k=Math.min(path.length-1,Math.max(1,Math.floor(path.length/2)));
+      const [a,b]=[path[k-1],path[k]],x=(a[0]+b[0])/2,y=(a[1]+b[1])/2;
+      const length=Math.hypot(b[0]-a[0],b[1]-a[1]);
+      if(length>1){
+        const u=(b[0]-a[0])/length,v=(b[1]-a[1])/length;
+        ctx.strokeStyle=foreground;ctx.lineWidth=2;
+        stroke([[x-6*u+5*v,y-6*v-5*u],[x,y],[x-6*u-5*v,y-6*v+5*u]]);
+      }
+    }
+    const drawn=[];
+    ctx.font='500 12px system-ui, sans-serif';ctx.textBaseline='bottom';ctx.textAlign='left';
+    for(const [name,point] of labels) {
+      const [x,y]=p(point);
+      const textWidth=ctx.measureText(name).width;
+      if(x<5||y<17||x+textWidth+10>width||y>height-4)continue;
+      if(drawn.some(([a,b,w])=>Math.abs(b-y)<16&&x<a+w+8&&x+textWidth+8>a)) continue;
+      drawn.push([x,y,textWidth]);
+      ctx.strokeStyle=background;ctx.lineWidth=4;ctx.strokeText(name,x+4,y-3);
+      ctx.fillStyle=foreground;ctx.fillText(name,x+4,y-3);
+    }
+    updateDetails();
+  }
+  function updateDetails() {
+    const peak=peakIndex();
+    if(selected<0){
+      details.textContent='Maksimum w mieście '+data.maxima[peak]+' tramwajów/h w jednym kierunku. Wybierz tor na mapie.';
+      return;
+    }
+    const row=tracks[selected], value=row[peak+1], lines=row[3];
+    details.textContent=row[4]
+      ? 'Niepewne przypisanie do toru · na geometrii projektu '+value[0]+' tramwajów/h · Linie '+lines.join(', ')+'.'
+      : 'W kierunku strzałki '+value[0]+' tramwajów/h · przeciwnie '+value[1]+' tramwajów/h'+(lines.length?' · Linie '+lines.join(', '):'')+'.';
+  }
+  canvas.addEventListener('click',event=>{
+    const bounds=canvas.getBoundingClientRect(),x=event.clientX-bounds.left,y=event.clientY-bounds.top;
+    let distance=11;
+    selected=-1;
+    for(const [i,points] of shape.entries()) for(let j=1;j<points.length;j++){
+      const near=gap(x,y,points[j-1],points[j]);
+      if(near<distance){distance=near;selected=i;}
+    }
+    render();
+  });
+  period.addEventListener('change',render);
+  frame.addEventListener('change',()=>{selected=-1;render();});
+  new ResizeObserver(render).observe(canvas);
+  new MutationObserver(render).observe(document.documentElement,{attributes:true,attributeFilter:['class','data-theme']});
+  render();
+})();
+</script>

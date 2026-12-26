@@ -103,7 +103,8 @@ export function LinePanel() {
                 <input
                   aria-label={`Czas: ${nameOf(seg.fromStopId)} → ${nameOf(seg.toStopId)}`}
                   title={(seg.travelTimeSource === "gtfs" || seg.travelTimeSource === "gtfs-import") ? `GTFS: mediana z ${seg.gtfsSamples ?? 0} przejazdów`
-                    : seg.travelTimeSource === "auto" ? "Czas obliczony z długości trasy" : "Czas ustawiony ręcznie"}
+                    : seg.travelTimeSource === "auto" ? "Czas obliczony z długości trasy"
+                    : seg.travelTimeSource === "baseline" ? "Czas zapisany w sieci bazowej" : "Czas ustawiony ręcznie"}
                   type="number"
                   min={1}
                   step={1}
@@ -147,6 +148,14 @@ export function LinePanel() {
         <p className="muted">Częstsze linie są nieco grubsze. Długość pojazdu ma niewielki wpływ; krótki autobus i krótki tramwaj mają tę samą grubość przy tym samym takcie.</p>
       </fieldset>
 
+      {line.gtfsSchedule && <div className="gtfs-schedule-note" role="note">
+        <strong>{line.gtfsScheduleAdjusted ? "Rozkład projektu oparty na GTFS" : "Rzeczywisty rozkład GTFS"}</strong>
+        <p>{line.gtfsScheduleAdjusted ? "Godziny kursów uwzględniają przebieg linii i projektowy przeplot." : "Godziny kursów pochodzą z GTFS."}
+          {" "}Suwaki pokazują przybliżony takt. Zmiana taktu, przesunięcia, koordynacji lub przystanków przełączy linię na rozkład taktowy.</p>
+        {!readOnly && <button type="button" className="ghost compact" onClick={() => updateLine(line.id, {
+          gtfsSchedule: undefined, gtfsScheduleAdjusted: undefined,
+        })}>Przełącz na takt</button>}
+      </div>}
       <TaktGrid value={line.takt} color={line.color} onChange={(p, v) => setTakt(line.id, p, v)} />
       </fieldset>
       <TimetablePanel key={line.id} line={line} />
@@ -172,9 +181,9 @@ export function LinePanel() {
         <input
           type="number"
           min={0}
-          step={0.5}
+          step={1}
           value={line.layoverMin}
-          onChange={(e) => updateLine(line.id, { layoverMin: Number(e.target.value) || 0 })}
+          onChange={(e) => updateLine(line.id, { layoverMin: Math.round(Number(e.target.value)) || 0 })}
         />
       </label>
 

@@ -103,7 +103,7 @@ async function writeCache(network: WalkingNetwork) {
 
 /** All clients share the server's persistent OSM cache and upstream fallback.
  * The deadline includes downloading and parsing the response body. */
-export async function fetchWalkingNetwork(fetcher: typeof fetch = fetch, timeoutMs = 30_000): Promise<WalkingNetwork> {
+export async function fetchWalkingNetwork(fetcher: typeof fetch = fetch, timeoutMs = 300_000): Promise<WalkingNetwork> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout>;
   const deadline = new Promise<never>((_, reject) => {
@@ -122,7 +122,7 @@ export async function fetchWalkingNetwork(fetcher: typeof fetch = fetch, timeout
       return network;
     })()]);
   } catch {
-    throw new Error("Serwery OSM nie odpowiedziały na czas lub są niedostępne. Spróbuj ponownie — pobieranie trwa najwyżej 30 sekund.");
+    throw new Error("Serwery OSM nie odpowiedziały na czas lub są niedostępne. Serwer ponowi pobieranie później; spróbuj ponownie za kilka minut.");
   } finally {
     clearTimeout(timer!);
     controller.abort();

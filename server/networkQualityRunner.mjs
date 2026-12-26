@@ -1,3 +1,4 @@
+import { integerSetting } from "./security.mjs";
 import { Worker } from "node:worker_threads";
 import { resolve } from "node:path";
 import * as developmentModule from "node:module";
@@ -23,7 +24,7 @@ export async function runNetworkQuality(request, _yieldBetweenOrigins, progress,
   const source = await workerSource();
   const automatic = request.network.coords.length >= 50000
     ? Math.max(1, Math.min(4, availableParallelism(), Math.floor(freemem() / (1536 * 1024 * 1024)))) : 1;
-  const workers = options.workers ?? automatic;
+  const workers = options.workers ?? integerSetting("TRANSPLAN_QUALITY_WORKERS", automatic, 4);
   if (!Number.isInteger(workers) || workers < 1 || workers > 4) throw new Error("Invalid quality worker count");
   return new Promise((resolve, reject) => {
     const worker = new Worker(source, { eval: true, workerData: { request, source, workers } });

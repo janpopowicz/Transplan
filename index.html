@@ -1,20 +1,58 @@
 <!doctype html>
 <html lang="pl">
-  <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="referrer" content="strict-origin" />
-    <title>Transplan — sieć komunikacji w Krakowie</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Figtree:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Fraunces:opsz,wght@9..144,500;9..144,650&display=swap"
-      rel="stylesheet"
-    />
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin">
+  <meta name="description" content="Projektuj linie tramwajowe i autobusowe w Krakowie. Układaj rozkłady, sprawdzaj czasy dojazdu i porównuj swoją sieć z bazą.">
+  <title>Transplan — projektowanie komunikacji miejskiej w Krakowie</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/src/landing.css">
+</head>
+<body>
+  <header class="wrap site-header">
+    <a class="wordmark" href="/">
+      <img src="/favicon.svg" width="32" height="32" alt="">
+      Transplan
+    </a>
+    <a href="/informacje.html">Dane i prywatność</a>
+  </header>
+  <main class="wrap">
+    <section class="hero" aria-labelledby="title">
+      <div>
+        <h1 id="title">Zaprojektuj komunikację w&nbsp;Krakowie</h1>
+        <p class="lead">Zmień trasy tramwajów i autobusów, ustaw częstotliwość kursów i sprawdź, dokąd da się dojechać w pół godziny.</p>
+        <a class="start" href="/edytor.html">Otwórz edytor <span aria-hidden="true">→</span></a>
+        <p class="hint">Bez konta. Projekt zapisuje się w przeglądarce.</p>
+      </div>
+      <section class="score" aria-labelledby="score-title">
+        <h2 id="score-title">Ocena sieci</h2>
+        <p>Porównaj dostępność swojej sieci z bazą roboczą dla tej samej pory dnia.</p>
+        <dl class="score-scale">
+          <div><dt>Baza robocza</dt><dd>100</dd></div>
+          <div><dt>Sam marsz</dt><dd>0</dd></div>
+        </dl>
+        <p>W edytorze wybierz <b>Ocena sieci</b>, ustaw porę i kliknij <b>Oblicz</b>.</p>
+      </section>
+    </section>
+    <section class="instructions" aria-labelledby="instructions-title">
+      <h2 id="instructions-title">Jak zacząć</h2>
+      <div class="steps">
+        <section>
+          <h3>Wczytaj rozkład</h3>
+          <p>Użyj <b>Plik → Importuj bieżący GTFS</b>, by zacząć od krakowskiej sieci. Możesz też zacząć od samej mapy przystanków.</p>
+        </section>
+        <section>
+          <h3>Poprowadź linię</h3>
+          <p>Użyj <b>Nowa linia</b>, wskaż kolejne przystanki i ustaw częstotliwość kursów.</p>
+        </section>
+        <section>
+          <h3>Sprawdź dojazd</h3>
+          <p>Włącz <b>Izochrony</b> i wskaż punkt na mapie. Zasięg podróży uwzględni dojścia, oczekiwanie i przesiadki.</p>
+        </section>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap site-footer">Transplan · Niezależny projekt dla Krakowa</footer>
+</body>
 </html>

@@ -1,0 +1,7 @@
+[Unit]
+Description=Check Transplan every five minutes
+[Timer]
+OnBootSec=120
+OnUnitActiveSec=300
+[Install]
+WantedBy=timers.target

@@ -8,15 +8,17 @@ import { mkdtemp, readFile, writeFile, rm, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { gzipSync, inflateRawSync } from "node:zlib";
-import { calculateNetworkQuality, calculateNetworkQualityAsync, normalizeNetworkQuality, combineNetworkQualityParts } from "../src/lib/networkQuality";
-import { NETWORK_QUALITY_PLACES, type QualityPlace } from "../src/lib/networkQualityPlaces";
+import { calculateNetworkQuality, calculateNetworkQualityAsync, normalizeNetworkQuality, combineNetworkQualityParts, scaleNetworkQuality, NETWORK_QUALITY_METRIC } from "../src/lib/networkQuality";
+import { NETWORK_QUALITY_PLACES, NETWORK_QUALITY_CATALOG_VERSION, type QualityPlace } from "../src/lib/networkQualityPlaces";
 import { calculateAccessibility, prepareAccessibilityBatch, projection } from "../src/lib/pedestrianRouting";
 import { prepareAreaRaster } from "../src/lib/accessibilityRaster";
 import { prepareMeanAccessibilityBatch } from "../src/lib/meanAccessibility";
+import { buildDailyTimetable, dailyStopDepartures } from "../src/lib/timetable";
 import { haversine } from "../src/lib/geo";
 import { DEFAULT_TAKT, BBOX } from "../src/constants";
 import type { Coord, Stop, TransitLine } from "../src/types";
 import type { WalkingNetwork } from "../src/lib/walkingNetwork";
+import type { NetworkQualityResult } from "../src/lib/networkQuality";
 import { runNetworkQuality } from "../server/networkQualityRunner.mjs";
 import { createNetworkQualityHandler } from "../server/networkQuality.mjs";
 
@@ -153,7 +155,7 @@ async function apiFixture(options = {}) {
   await writeFile(file, gzipSync(JSON.stringify({ elements })));
   await writeFile(stopsFile, JSON.stringify({ version: 1, stops: [] }));
   let loads = 0;
-  const handler = createNetworkQualityHandler({ stopsFile, source: async () => { loads++; return { file, stale: false }; }, places: [places[0]], ...options });
+  const handler = createNetworkQualityHandler({ frozenFile: "", stopsFile, source: async () => { loads++; return { file, stale: false }; }, places: [places[0]], ...options });
   const server = createServer((req, res) => { void handler(req, res); }); server.listen(0, "127.0.0.1"); await once(server, "listening");
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/network-quality`;
   return { url, file, loads: () => loads, post: (value: unknown, extraHeaders = {}) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...extraHeaders }, body: JSON.stringify(value) }),
@@ -189,7 +191,7 @@ test("quality HTTP API runs a real worker, exposes catalog/progress, caches snap
 test("quality API validates input before loading OSM and rejects cross-origin requests", async () => {
   const api = await apiFixture();
   try {
-    for (const body of [{ proposal, period: "bad" }, { proposal, period: "wd_am", extra: true }, { proposal: { ...proposal, extra: true }, period: "wd_am" }]) {
+    for (const body of [{ proposal, period: "bad" }, { proposal, period: "wd_am", extra: true }, { proposal, period: "wd_am", scale: "percent" }, { proposal: { ...proposal, extra: true }, period: "wd_am" }]) {
       assert.equal((await api.post(body)).status, 400);
     }
     assert.equal((await api.post({ proposal, period: "wd_am" }, { Origin: "https://foreign.example" })).status, 403);
@@ -236,41 +238,65 @@ test("normalization anchors walking at 0, today's GTFS at 100 and permits scores
   assert.throws(() => normalizeNetworkQuality(baseline, baseline, walking, "bad"), /Niezgodne/);
 });
 
-test("scaled API uses today's GTFS, shares reference results, and computes zero for no transit", async () => {
-  let baselineLoads = 0;
-  const snapshot = { version: 1, at: 1000, lines: [route], stops };
-  const api = await apiFixture({ date: () => "20261104", gtfsSource: async (options: { requireToday: boolean }) => {
-    baselineLoads++; assert.equal(options.requireToday, true); return { snapshot, date: "20261104", stale: false };
-  }, walkingElements: [{ type: "way", id: 1, nodes: [1, 2], geometry: [coords[0], coords[2]].map(([lon, lat]) => ({ lon, lat })), tags: { highway: "footway" } }] });
+test("scaled API uses the stored offline baseline and evaluates only the project", async () => {
+  let calculations = 0;
+  const walkingElements = [{ type: "way", id: 1, nodes: [1, 2], geometry: [coords[0], coords[2]].map(([lon, lat]) => ({ lon, lat })), tags: { highway: "footway" } }];
   const imported = { ...proposal, lines: [route], localStops: stops };
+  // Derive the reference values from the same fixture, as the offline script does.
+  const probe = await apiFixture({ walkingElements });
+  let gtfsScore: number, walkingScore: number;
   try {
-    const first = await api.post({ proposal: imported, period: "wd_am", scale: "gtfs" }); assert.equal(first.status, 202);
-    const firstJob = await first.json(), baseline = await poll(`${api.url}/${firstJob.id}`);
-    assert.equal(baseline.response.status, 200);
-    assert.equal(baseline.job.result.normalization.score, 100);
-    assert.equal(baseline.job.result.normalization.baselineDate, "20261104");
-    assert.equal(baseline.job.totalOrigins, 3); assert.equal(baseline.job.completedOrigins, 3);
-    const weaker = await (await api.post({ proposal: { ...imported, lines: [{ ...route, takt: { ...route.takt, wd_am: 20 } }] }, period: "wd_am", scale: "gtfs" })).json();
+    gtfsScore = (await poll(`${probe.url}/${(await (await probe.post({ proposal: imported, period: "wd_am" })).json()).id}`)).job.result.scoreKm2;
+    walkingScore = (await poll(`${probe.url}/${(await (await probe.post({ proposal, period: "wd_am" })).json()).id}`)).job.result.scoreKm2;
+  } finally { await probe.close(); }
+  assert.ok(gtfsScore > walkingScore);
+  const gtfsBaseline = { metric: NETWORK_QUALITY_METRIC, catalogVersion: NETWORK_QUALITY_CATALOG_VERSION, computedAt: "2026-11-05T00:00:00.000Z",
+    gtfsDate: "20261105", gtfsFeeds: null, osmTimestamp: "2026-11-05T19:28:36Z", walkingFetchedAt: 0,
+    walkingOnlyScoreKm2: walkingScore, gtfsScoreKm2: { wd_am: gtfsScore } };
+  const baseline = { metric: gtfsBaseline.metric, catalogVersion: gtfsBaseline.catalogVersion,
+    computedAt: gtfsBaseline.computedAt, osmTimestamp: null, walkingFetchedAt: 0,
+    proposalName: "baseline_roboczy.json", proposalSha256: "a".repeat(64), stopCatalogueSha256: "b".repeat(64),
+    walkingOnlyScoreKm2: walkingScore, proposalScoreKm2: { wd_am: gtfsScore } };
+  const api = await apiFixture({ walkingElements, baseline, gtfsBaseline,
+    calculate: async (...args: Parameters<typeof runNetworkQuality>) => { calculations++; return runNetworkQuality(...args); } });
+  try {
+    const first = await (await api.post({ proposal: imported, period: "wd_am" })).json();
+    assert.equal(first.totalOrigins, 1);
+    const reference = await poll(`${api.url}/${first.id}`);
+    assert.equal(reference.response.status, 200);
+    assert.equal(reference.job.result.normalization.score, null);
+    assert.ok(Math.abs(scaleNetworkQuality(reference.job.result, baseline).normalization!.score! - 100) < 1e-9);
+    assert.equal(reference.job.result.normalization.scale, "proposal-baseline-100");
+    assert.equal(reference.job.result.normalization.baselineName, "baseline_roboczy.json");
+    assert.equal(reference.job.result.normalization.baselineSha256, baseline.proposalSha256);
+    assert.equal(reference.job.result.normalization.baselineDataMatch, false);
+    assert.equal(reference.job.result.normalization.baselineComputedAt, baseline.computedAt);
+    const weaker = await (await api.post({ proposal: { ...imported, lines: [{ ...route, takt: { ...route.takt, wd_am: 20 } }] }, period: "wd_am", scale: "proposal" })).json();
     const worse = await poll(`${api.url}/${weaker.id}`);
-    assert.equal(worse.response.status, 200);
-    assert.equal(worse.job.totalOrigins, 1);
-    assert.ok(worse.job.result.normalization.score < 100);
-    assert.ok(worse.job.result.normalization.score >= 0);
-    const empty = await (await api.post({ proposal, period: "wd_am", scale: "gtfs" })).json();
-    const noTransit = await poll(`${api.url}/${empty.id}`);
-    assert.equal(noTransit.response.status, 200); assert.equal(noTransit.job.result.normalization.score, 0);
-    assert.equal(baselineLoads, 3);
+    assert.equal(worse.job.result.normalization.score, null);
+    assert.ok(worse.job.result.scoreKm2 < reference.job.result.scoreKm2);
+    const empty = await (await api.post({ proposal, period: "wd_am" })).json();
+    assert.equal((await poll(`${api.url}/${empty.id}`)).job.result.normalization.score, null);
+    assert.equal(calculations, 3, "one calculation per project, no reference calculations");
+    const gtfs = await (await api.post({ proposal: imported, period: "wd_am", scale: "gtfs" })).json();
+    assert.equal((await poll(`${api.url}/${gtfs.id}`)).job.result.normalization.baselineDate, "20261105");
+    const raw = await (await api.post({ proposal: imported, period: "wd_am", scale: "raw" })).json();
+    assert.equal((await poll(`${api.url}/${raw.id}`)).job.result.normalization, undefined);
+    const otherPeriod = await (await api.post({ proposal, period: "wd_pm" })).json();
+    const missing = (await poll(`${api.url}/${otherPeriod.id}`)).job.result.normalization;
+    assert.equal(missing.score, null); assert.equal(missing.reason, "baseline-missing");
   } finally { await api.close(); }
 });
 
-test("scaled API never substitutes yesterday's GTFS for today's baseline", async () => {
-  const api = await apiFixture({ date: () => "20261104", gtfsSource: async () => ({ date: "20261103", snapshot: { lines: [], stops: [] } }) });
-  try {
-    assert.equal((await api.post({ proposal, period: "wd_am", scale: "gtfs" })).status, 502);
-    assert.equal((await api.post({ proposal, period: "wd_am", scale: "percent" })).status, 400);
-  } finally { await api.close(); }
+test("stored baseline scaling reports a missing or incompatible reference instead of guessing", () => {
+  const result = { metric: NETWORK_QUALITY_METRIC, catalogVersion: NETWORK_QUALITY_CATALOG_VERSION, period: "wd_am", scoreKm2: 1.5 } as NetworkQualityResult;
+  assert.equal(scaleNetworkQuality(result, null).normalization!.reason, "baseline-missing");
+  const baseline = { metric: NETWORK_QUALITY_METRIC as const, catalogVersion: "old", computedAt: "x", gtfsDate: "20261105", gtfsFeeds: null,
+    osmTimestamp: null, walkingFetchedAt: 0, walkingOnlyScoreKm2: 1, gtfsScoreKm2: { wd_am: 2 } };
+  assert.equal(scaleNetworkQuality(result, baseline).normalization!.reason, "baseline-catalog-mismatch");
+  const flat = scaleNetworkQuality({ ...result, catalogVersion: "old" }, { ...baseline, gtfsScoreKm2: { wd_am: 1 } }).normalization!;
+  assert.equal(flat.score, null); assert.equal(flat.reason, "baseline-has-no-transit-gain");
 });
-
 
 test("contracted mean routing restores every geometry vertex, including changing approach ends", () => {
   const path: Coord[] = Array.from({ length: 61 }, (_, i) => [19.94 + i * 0.001, 50.06]);
@@ -371,4 +397,85 @@ test("portable routing kernel matches its C source and imports only isolated mem
   assert.ok(generated.includes("Source SHA-256: " + createHash("sha256").update(source).digest("hex")));
   const module = new WebAssembly.Module(Buffer.from(MEAN_ROUTING_WASM, "base64"));
   assert.deepEqual(WebAssembly.Module.imports(module), [{ module: "env", name: "memory", kind: "memory" }]);
+});
+
+test("reachable cells are weighted by population density; null keeps plain area", () => {
+  // Residents only west of 19.98° E: the first place's street is dense, the second's is empty.
+  const width = 60, height = 26;
+  const density = Array.from({ length: width * height }, (_, i) => 19.68 + (i % width + 0.5) * 0.01 < 19.98 ? 1000 : 0);
+  const population = { source: "test", grid: { west: 19.68, north: 50.18, step: 0.01, width, height, density } };
+  const plain = calculateNetworkQuality({ ...request, lines: [], population: null });
+  const weighted = calculateNetworkQuality({ ...request, lines: [], population });
+  assert.equal(plain.populationSource, null);
+  assert.equal(weighted.populationSource, "test");
+  assert.ok(Math.abs(plain.places[0].scoreKm2 - plain.places[1].scoreKm2) < 0.02, "symmetric streets have equal plain area");
+  assert.equal(weighted.places[1].scoreKm2, 0, "an empty district adds nothing");
+  // Half the cells hold all residents, so their mean-1 weight is 2.
+  assert.ok(Math.abs(weighted.places[0].scoreKm2 / plain.places[0].scoreKm2 - 2) < 0.2);
+  assert.ok(weighted.scoreKm2 > plain.scoreKm2, "the heavier place sits in the dense district");
+  assert.throws(() => calculateNetworkQuality({ ...request, population: { source: "empty", grid: { ...population.grid, density: density.map(() => 0) } } }), /gęstości/);
+});
+
+test("points attach to the main walking network rather than a nearby isolated footway", () => {
+  const main: Coord[] = Array.from({ length: 6 }, (_, i) => [19.94 + i * 0.002, 50.06]);
+  const island: Coord[] = [[19.945, 50.0615], [19.9455, 50.0615]];
+  const net: WalkingNetwork = { coords: [...main, ...island], fetchedAt: 0, edges: [
+    ...main.slice(1).map((_, i) => ({ from: i, to: i + 1, meters: haversine(main[i], main[i + 1]), forward: true, backward: true })),
+    { from: 6, to: 7, meters: haversine(island[0], island[1]), forward: true, backward: true }] };
+  const at = (lat: number) => calculateAccessibility({ stops: [], lines: [], period: "wd_am", network: net, origin: [19.9452, lat] });
+  const near = at(50.0612);
+  assert.ok(Math.abs(near.originSnapMeters - haversine([19.9452, 50.0612], [19.9452, 50.06])) < 1, "main street 133 m away beats the island 33 m away");
+  assert.ok(Number.isFinite(near.times[0]) && Number.isFinite(near.times[5]));
+  // Nothing of the main network within 150 m: the island is still better than no connection.
+  const far = at(50.0616);
+  assert.ok(far.originSnapMeters < 20);
+  assert.equal(far.times[0], Infinity);
+});
+
+test("a line with its real GTFS timetable runs exactly those departures in JS routing, the WASM kernel and the day timetable", () => {
+  const path: Coord[] = Array.from({ length: 31 }, (_, i) => [19.94 + i * 0.001, 50.06]);
+  const source: Coord = [19.93, 50.045];
+  const coords: Coord[] = [...path, source, [source[0] + .001, source[1]]];
+  const walking: WalkingNetwork = { coords, fetchedAt: 0, edges: [
+    ...path.slice(1).map((p, i) => ({ from: i, to: i + 1, meters: haversine(path[i], p), forward: true, backward: true })),
+    { from: 31, to: 32, meters: 71.5, forward: true, backward: true },
+  ] };
+  const stop = (id: string, point: Coord): Stop => ({ id, name: id, lon: point[0], lat: point[1], modes: ["bus"], source: "local" });
+  const platforms = [stop("o", source), stop("a", path[0]), stop("b", path[30])];
+  // Irregular real departures (6:01, 6:04, 6:17, 6:35, 6:42, 7:10 …); the takt says 10 min.
+  const real = [361, 364, 377, 395, 402, 430, 455, 470, 600];
+  const scheduled: TransitLine = { ...route, id: "real", takt: { ...route.takt, wd_am: 10 }, departureOffsetMin: 0,
+    outboundStopIds: ["o", "b"], inboundStopIds: [], terminus1Id: "o", terminus2Id: "b",
+    segments: [{ ...route.segments[0], id: "real-leg", fromStopId: "o", toStopId: "b", travelMin: 2 }],
+    gtfsSchedule: { weekday: { outbound: real } } };
+  const takt: TransitLine = { ...route, id: "takt", departureOffsetMin: 5, outboundStopIds: ["o", "a"], inboundStopIds: [], terminus1Id: "o", terminus2Id: "a",
+    segments: [{ ...route.segments[0], id: "takt-leg", fromStopId: "o", toStopId: "a", travelMin: 2 }] };
+  const input = { ...request, stops: platforms, lines: [scheduled, takt], network: walking };
+  // Day timetable lists the real departures of the period, not the 10-minute takt.
+  const runs = buildDailyTimetable([scheduled], "weekday");
+  assert.deepEqual(dailyStopDepartures(runs, "real", "outbound", "o"), real);
+  // One departure moment: the wait for the next real trip at "o" plus 2 minutes of riding.
+  const walk = 0; // the origin is the platform itself
+  const at = (minute: number) => calculateAccessibility({ ...input, origin: source, departureMinute: minute }).stopTimes.get("b")!;
+  const nextReal = (t: number) => real.find((d) => d - 360 >= t + walk - 1e-9)! - 360;
+  for (const minute of [0, 3, 10, 20, 37, 50]) assert.ok(Math.abs(at(minute) - (nextReal(minute) + 2 - minute)) < 1e-9, `start ${minute}: ${at(minute)} vs ${nextReal(minute) + 2 - minute}, walk ${walk}`);
+  // The contracted WASM mean equals the JS mean over all 60 departure moments.
+  const batch = prepareMeanAccessibilityBatch(input, [source, path[15]]);
+  for (const [i, origin] of [source, path[15]].entries()) {
+    const actual = batch.calculate(i)!, expected = calculateAccessibility({ ...input, origin });
+    for (let node = 0; node < coords.length; node++) assert.ok(actual.times[node] === expected.times[node]
+      || Math.abs(actual.times[node] - expected.times[node]) < 1e-8, `origin ${i}, node ${node}: ${actual.times[node]} vs ${expected.times[node]}`);
+  }
+  // Without the timetable the same line follows its takt, which gives another mean.
+  const asTakt = calculateAccessibility({ ...input, origin: source, lines: [{ ...scheduled, gtfsSchedule: undefined }, takt] }).stopTimes.get("b")!;
+  assert.notEqual(Math.round(asTakt * 1e6), Math.round(calculateAccessibility({ ...input, origin: source }).stopTimes.get("b")! * 1e6));
+});
+
+test("frozen comparison fails closed when the extract hash differs", async () => {
+  const api = await apiFixture({ frozenFile: "public/stops.json" });
+  try {
+    assert.equal((await api.post({ proposal, period: "wd_am" })).status, 503);
+    assert.equal(api.loads(), 0);
+    assert.equal((await api.post({ proposal, period: "wd_am", scale: "raw" })).status, 202);
+  } finally { await api.close(); }
 });

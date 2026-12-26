@@ -56,6 +56,10 @@ export function nearestPointOnLine(
   line: Coord[],
 ): { coord: Coord; dist: number; index: number } {
   let best = { coord: line[0], dist: Infinity, index: 0 };
+  // Planar meters are within a fraction of a percent of haversine at city
+  // scale; use them to skip vertices that cannot win, haversine for the rest.
+  const kx = 111_195 * Math.cos(toRad(p[1]));
+  const ky = 111_195;
   for (let i = 0; i < line.length - 1; i++) {
     const a = line[i];
     const b = line[i + 1];
@@ -71,7 +75,10 @@ export function nearestPointOnLine(
                 len2,
             ),
           );
-    const coord: Coord = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    const x = a[0] + t * (b[0] - a[0]);
+    const y = a[1] + t * (b[1] - a[1]);
+    if (best.dist < Infinity && Math.hypot((x - p[0]) * kx, (y - p[1]) * ky) > best.dist * 1.02 + 1) continue;
+    const coord: Coord = [x, y];
     const dist = haversine(p, coord);
     if (dist < best.dist) best = { coord, dist, index: i };
   }
@@ -213,6 +220,42 @@ export function densifyLine(line: Coord[], maxM: number): Coord[] {
   return out;
 }
 
+/**
+ * Douglas–Peucker in local planar meters. Rendering densifies lines every few
+ * meters for smooth offsets; most of those vertices are collinear and only cost
+ * worker transfer, tiling and GPU time. Endpoints are always kept.
+ */
+export function simplifyLine(line: Coord[], toleranceM: number): Coord[] {
+  if (line.length <= 2 || !(toleranceM > 0)) return line;
+  const kx = 111_195 * Math.cos(toRad(line[0][1]));
+  const ky = 111_195;
+  const tol2 = toleranceM * toleranceM;
+  const keep = new Uint8Array(line.length);
+  keep[0] = keep[line.length - 1] = 1;
+  const stack: number[] = [0, line.length - 1];
+  while (stack.length) {
+    const last = stack.pop()!;
+    const first = stack.pop()!;
+    const ax = line[first][0] * kx, ay = line[first][1] * ky;
+    const ex = line[last][0] * kx - ax, ey = line[last][1] * ky - ay;
+    const len2 = ex * ex + ey * ey;
+    let worst = -1, index = -1;
+    for (let i = first + 1; i < last; i++) {
+      const px = line[i][0] * kx - ax, py = line[i][1] * ky - ay;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, (px * ex + py * ey) / len2)) : 0;
+      const d2 = (px - t * ex) ** 2 + (py - t * ey) ** 2;
+      if (d2 > worst) { worst = d2; index = i; }
+    }
+    if (index >= 0 && worst > tol2) {
+      keep[index] = 1;
+      stack.push(first, index, index, last);
+    }
+  }
+  const out: Coord[] = [];
+  for (let i = 0; i < line.length; i++) if (keep[i]) out.push(line[i]);
+  return out;
+}
+
 export function metersPerPixel(lat: number, zoom: number): number {
   // MapLibre uses a 512 px world tile, including when raster tiles are 256 px.
   return (78271.51696 * Math.cos(toRad(lat))) / 2 ** zoom;
@@ -234,7 +277,38 @@ export function offsetLine(line: Coord[], meters: number[]): Coord[] {
   });
 }
 
+/**
+ * Per-vertex degrees-per-meter shift that `offsetLine` would apply. The shift is
+ * linear in meters, so a line offset at many zoom levels can reuse this basis
+ * with `applyOffset` instead of recomputing normals each time.
+ */
+export function offsetBasis(line: Coord[]): Float64Array {
+  const basis = new Float64Array(line.length * 2);
+  if (line.length < 2) return basis;
+  for (let i = 0; i < line.length; i++) {
+    const v = shiftVector(line, i);
+    if (!v) continue;
+    const cos = Math.cos(toRad(line[i][1]));
+    basis[i * 2] = v[0] / (111320 * Math.max(0.2, cos));
+    basis[i * 2 + 1] = v[1] / 110540;
+  }
+  return basis;
+}
+
+/** Same result as `offsetLine(line, line.map(() => meters))`, using `offsetBasis(line)`. */
+export function applyOffset(line: Coord[], basis: Float64Array, meters: number): Coord[] {
+  if (line.length < 2) return line.slice();
+  if (Math.abs(meters) < 0.05) return line.slice();
+  return line.map((p, i): Coord => [p[0] + basis[i * 2] * meters, p[1] + basis[i * 2 + 1] * meters]);
+}
+
 function shiftRight(line: Coord[], i: number, meters: number): Coord {
+  const v = shiftVector(line, i);
+  return v ? fromLocal([v[0] * meters, v[1] * meters], line[i]) : line[i];
+}
+
+/** Local-meter direction (scaled for miter joins) of a 1 m right shift at vertex `i`. */
+function shiftVector(line: Coord[], i: number): [number, number] | null {
   const p = line[i];
   const prev = i > 0 ? line[i - 1] : p;
   const next = i < line.length - 1 ? line[i + 1] : p;
@@ -250,8 +324,7 @@ function shiftRight(line: Coord[], i: number, meters: number): Coord {
         : inT && outT
           ? unit([inT[0] + outT[0], inT[1] + outT[1]])
           : (inT ?? outT);
-  if (!t) return p;
-  const n: [number, number] = [t[1], -t[0]];
+  if (!t) return null;
   if (inT && outT && i > 0 && i < line.length - 1) {
     const nIn: [number, number] = [inT[1], -inT[0]];
     const nOut: [number, number] = [outT[1], -outT[0]];
@@ -259,12 +332,10 @@ function shiftRight(line: Coord[], i: number, meters: number): Coord {
     const sl = Math.hypot(sum[0], sum[1]);
     if (sl > 0.35) {
       const miter = 2 / sl;
-      if (miter <= 3.2) {
-        return fromLocal([sum[0] * (meters / sl), sum[1] * (meters / sl)], p);
-      }
+      if (miter <= 3.2) return [sum[0] / sl, sum[1] / sl];
     }
   }
-  return fromLocal([n[0] * meters, n[1] * meters], p);
+  return [t[1], -t[0]];
 }
 
 function toLocal(c: Coord, origin: Coord): [number, number] {

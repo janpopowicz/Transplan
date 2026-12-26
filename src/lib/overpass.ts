@@ -163,3 +163,71 @@ export function findOppositeStops(stop: Stop, all: Stop[], headingFrom?: Coord):
       );
     });
 }
+
+/* Browser cache of the road network. ~133k ways / 0.7M vertices for Kraków:
+ * the parsed tracks take ~74 MB of heap either way, but re-downloading costs
+ * 13 MB of transfer and a ~300 MB parsing peak per page load. Stored as packed
+ * typed arrays (~22 MB in IndexedDB), so reading needs only that much extra. */
+const ROADS_DB = "transplan-roads";
+const ROADS_KEY = "krakow-roads-v1";
+const ROADS_AGE = 7 * 24 * 60 * 60 * 1000;
+interface PackedRoads { at: number; ids: Float64Array; construction: Uint8Array; offsets: Uint32Array; coords: Float64Array }
+
+export function packRoads(roads: TramTrack[], at = Date.now()): PackedRoads {
+  const offsets = new Uint32Array(roads.length + 1);
+  roads.forEach((road, i) => { offsets[i + 1] = offsets[i] + road.geometry.length; });
+  const coords = new Float64Array(offsets[roads.length] * 2);
+  const ids = new Float64Array(roads.length), construction = new Uint8Array(roads.length);
+  roads.forEach((road, i) => {
+    ids[i] = road.osmId ?? 0; construction[i] = road.construction ? 1 : 0;
+    road.geometry.forEach(([lon, lat], j) => { coords[(offsets[i] + j) * 2] = lon; coords[(offsets[i] + j) * 2 + 1] = lat; });
+  });
+  return { at, ids, construction, offsets, coords };
+}
+
+export function unpackRoads(packed: PackedRoads): TramTrack[] {
+  const roads: TramTrack[] = [];
+  for (let i = 0; i < packed.ids.length; i++) {
+    const geometry: Coord[] = [];
+    for (let j = packed.offsets[i]; j < packed.offsets[i + 1]; j++) geometry.push([packed.coords[j * 2], packed.coords[j * 2 + 1]]);
+    roads.push({ id: `osm-road-${packed.ids[i]}`, geometry, construction: packed.construction[i] === 1, source: "osm", kind: "road", osmId: packed.ids[i] });
+  }
+  return roads;
+}
+
+function roadsStore<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(ROADS_DB, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("roads");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction("roads", mode), request = action(tx.objectStore("roads"));
+        tx.oncomplete = () => { db.close(); resolve(request.result); };
+        tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+      } catch (error) { db.close(); reject(error); }
+    };
+  });
+}
+
+let roadsRefresh: Promise<TramTrack[]> | null = null;
+function refreshRoads(): Promise<TramTrack[]> {
+  return roadsRefresh ??= fetchOsmRoads().then(async (roads) => {
+    await roadsStore("readwrite", (store) => store.put(packRoads(roads), ROADS_KEY)).catch(() => {});
+    return roads;
+  }).finally(() => { roadsRefresh = null; });
+}
+
+/** Roads from IndexedDB when available (an expired copy is still used and
+ * refreshed in the background for the next visit), otherwise from /overpass. */
+export async function loadOsmRoads(force = false): Promise<TramTrack[]> {
+  if (!force && typeof indexedDB !== "undefined") {
+    const packed = await roadsStore<PackedRoads | undefined>("readonly", (store) => store.get(ROADS_KEY)).catch(() => undefined);
+    if (packed?.ids?.length) {
+      if (Date.now() - packed.at > ROADS_AGE) void refreshRoads().catch(() => {});
+      return unpackRoads(packed);
+    }
+  }
+  return refreshRoads();
+}

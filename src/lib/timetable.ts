@@ -10,6 +10,10 @@ export interface TimetableRun {
   elapsed: number[];
   headway: number;
   phase: number;
+  /** Real GTFS departures from the run's first stop, minutes after the period
+   * start (sorted, may extend past the period). Present: the run follows them
+   * and headway/phase are only the takt approximation. */
+  schedule?: number[];
 }
 export interface SharedSection {
   stops: string[];
@@ -17,18 +21,68 @@ export interface SharedSection {
   starts: number[];
 }
 export const modulo = (value: number, period: number) => ((value % period) + period) % period;
-export function nextDeparture(time: number, phase: number, headway: number) {
-  return phase + Math.ceil((time - phase - 1e-9) / headway) * headway;
+/** Every departure lies on a whole minute. The k-th departure after the
+ * phase is floor(k·takt), so a 7.5 min takt alternates 7 and 8 minutes. */
+export const gridDeparture = (phase: number, headway: number, k: number) => phase + Math.floor(k * headway + 1e-9);
+/** Smallest index k whose departure is not earlier than `time`. */
+export function departureIndex(time: number, phase: number, headway: number) {
+  let k = Math.floor((time - phase) / headway) - 1;
+  while (gridDeparture(phase, headway, k) < time - 1e-9) k++;
+  return k;
 }
+export function nextDeparture(time: number, phase: number, headway: number) {
+  return gridDeparture(phase, headway, departureIndex(time, phase, headway));
+}
+/** First listed departure (shifted by `offset`) not earlier than `time`; Infinity if none. */
+export function listDeparture(list: ArrayLike<number>, offset: number, time: number) {
+  let lo = 0, hi = list.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid] + offset < time - 1e-9) lo = mid + 1; else hi = mid; }
+  return lo < list.length ? list[lo] + offset : Infinity;
+}
+/** Next departure of a run at its platform `index`, by schedule or takt. */
+export function runNextDeparture(run: TimetableRun, time: number, index = 0) {
+  return run.schedule ? listDeparture(run.schedule, run.elapsed[index], time) : nextDeparture(time, run.phase + run.elapsed[index], run.headway);
+}
+/** Departures of a run at platform `index` in [from, to), minutes after the period start. */
+export function runDepartures(run: TimetableRun, from: number, to: number, index = 0, limit = 2000) {
+  const result: number[] = [];
+  if (run.schedule) { for (const t of run.schedule) { const v = t + run.elapsed[index]; if (v >= from - 1e-9 && v < to - 1e-9) result.push(v); } return result; }
+  const phase = run.phase + run.elapsed[index];
+  for (let k = departureIndex(from, phase, run.headway); result.length < limit; k++) {
+    const v = gridDeparture(phase, run.headway, k); if (v >= to - 1e-9) break; result.push(v);
+  }
+  return result;
+}
+/** GTFS service-day minutes of `list` as minutes after `start`, in [from, to).
+ * Times after midnight may be stored as 0:xx or 24:xx; both map onto the night. */
+export function scheduledMinutes(list: readonly number[], start: number, from: number, to: number) {
+  const result = new Set<number>();
+  for (const t of list) for (const v of [t - 1440, t, t + 1440]) if (v - start >= from && v - start < to) result.add(v - start);
+  return [...result].sort((a, b) => a - b);
+}
+const dayOf = (period: PeriodId) => PERIODS.find((p) => p.id === period)!.group as "weekday" | "weekend";
+/** Shortest whole-minute repetition of the departure pattern (15 for 7.5). */
+export function departureCycle(headway: number) {
+  for (let k = 1; k <= 16; k++) if (Math.abs(k * headway - Math.round(k * headway)) < 1e-9) return Math.round(k * headway);
+  return headway;
+}
+/** Phases are whole minutes, normalised to one repetition of the pattern. */
+export const normalizePhase = (phase: number, headway: number) => modulo(Math.round(phase), departureCycle(headway));
 
 /** A missing leg breaks the vehicle's path. Platforms remain distinct. */
 export function timetableRuns(lines: TransitLine[], period?: PeriodId): TimetableRun[] {
   const runs: TimetableRun[] = [];
   for (const line of lines) {
-    const headway = period ? line.takt[period] : 1;
-    if (headway == null || !Number.isFinite(headway) || headway <= 0) continue;
+    const takt = period ? line.takt[period] : 1;
     for (const direction of ["outbound", "inbound"] as const) {
-      if (period && line.serviceWindows && !line.serviceWindows[period]?.[direction]) continue;
+      // A real GTFS timetable replaces takt, phase and service window.
+      const list = period ? line.gtfsSchedule?.[dayOf(period)]?.[direction] : undefined;
+      const start = period ? periodStartMinute(period) : 0, end = period ? periodEndMinute(period) : 0;
+      const schedule = list ? scheduledMinutes(list, start, -60, end - start + 300) : undefined;
+      if (schedule && !schedule.some((t) => t >= 0 && t < end - start)) continue;
+      const headway = schedule ? takt ?? 60 : takt;
+      if (headway == null || !Number.isFinite(headway) || headway <= 0) continue;
+      if (!schedule && period && line.serviceWindows && !line.serviceWindows[period]?.[direction]) continue;
       const ids = [...(direction === "outbound" ? line.outboundStopIds : line.inboundStopIds)];
       if (direction === "inbound" && line.terminus2Id && ids[0] !== line.terminus2Id &&
         line.segments.some((s) => s.direction === direction && s.fromStopId === line.terminus2Id && s.toStopId === ids[0])) ids.unshift(line.terminus2Id);
@@ -42,7 +96,9 @@ export function timetableRuns(lines: TransitLine[], period?: PeriodId): Timetabl
         if (!minutes.length) return;
         const elapsed = [0];
         for (const time of minutes) elapsed.push(elapsed.at(-1)! + time);
-        runs.push({ lineId: line.id, direction, stops, minutes, elapsed, headway, phase: (period ? line.departureOffsets?.[period]?.[direction] : undefined) ?? line.departureOffsetMin ?? 0 });
+        const phase = Math.round((period ? line.departureOffsets?.[period]?.[direction] : undefined) ?? line.departureOffsetMin ?? 0);
+        // Only the piece starting at the first stop knows the real departure times.
+        runs.push({ lineId: line.id, direction, stops, minutes, elapsed, headway, phase, ...(schedule && stops[0] === ids[0] ? { schedule } : {}) });
       };
       for (let i = 1; i < ids.length; i++) {
         const time = legs.get(JSON.stringify([ids[i - 1], ids[i]]));
@@ -176,13 +232,13 @@ function solvePhases(nodes: number[], constraints: Constraint[], runs: Timetable
   // A conflicting cycle (including legacy three-line cliques) gets an explicit
   // approximation, never a claim of an exact even takt. Keep the root fixed so
   // translating any member still translates every line identically.
-  const phases = new Map(nodes.map((node, i) => [node, i * runs[node].headway / nodes.length]));
+  const phases = new Map(nodes.map((node, i) => [node, Math.round(i * runs[node].headway / nodes.length)]));
   const score = () => constraints.reduce((sum, c) => sum + (phaseError(phases.get(c.b)! - phases.get(c.a)! - c.delta, c.period) / c.period) ** 2, 0);
   let best = score();
   for (let pass = 0; pass < 8; pass++) for (const node of nodes.slice(1)) {
     let chosen = phases.get(node)!;
-    for (let step = 0; step < 120; step++) {
-      phases.set(node, step * runs[node].headway / 120);
+    for (let step = 0; step < departureCycle(runs[node].headway); step++) {
+      phases.set(node, step);
       const cost = score();
       if (cost < best - 1e-12) { best = cost; chosen = phases.get(node)!; }
     }
@@ -205,9 +261,12 @@ export function coordinationPlan(lines: TransitLine[], period: PeriodId) {
     for (const section of sections) {
       const ia = byKey.get(runKey(section.runs[0])), ib = byKey.get(runKey(section.runs[1]));
       if (ia === undefined || ib === undefined) continue;
+      // Real GTFS timetables are fixed; coordinating a line switches it to takt first.
+      if (runs[ia].schedule || runs[ib].schedule) continue;
       const interval = Math.min(ta, tb);
       constraints.push({ a: ia, b: ib, period: interval, pair,
-        delta: runs[ia].elapsed[section.starts[0]] - runs[ib].elapsed[section.starts[1]] + interval / 2 });
+        // Half the takt, as a whole minute (2.5 → 3, 3.75 → 4).
+        delta: runs[ia].elapsed[section.starts[0]] - runs[ib].elapsed[section.starts[1]] + Math.round(interval / 2) });
     }
   }
   const remaining = new Set(constraints.flatMap((c) => [c.a, c.b]));
@@ -230,7 +289,7 @@ export function coordinationPlan(lines: TransitLine[], period: PeriodId) {
     const root = coordinationMembers(lines, byId.get(runs[first].lineId)!).sort((a, b) => a.id.localeCompare(b.id))[0];
     const translation = root.departureOffsets?.[period]?.[runs[first].direction] ?? root.departureOffsetMin ?? 0;
     for (const node of ordered) {
-      runs[node].phase = modulo(solution.phases.get(node)! + translation, runs[node].headway);
+      runs[node].phase = normalizePhase(solution.phases.get(node)! + translation, runs[node].headway);
       remaining.delete(node);
     }
     if (!solution.exact) for (const c of selected) if (phaseError(solution.phases.get(c.b)! - solution.phases.get(c.a)! - c.delta, c.period) > 1e-6) {
@@ -250,38 +309,35 @@ export function shiftDeparture(lines: TransitLine[], id: string, value: number, 
   const line = lines.find((l) => l.id === id);
   if (!line || !Number.isFinite(value)) return lines;
   const run = buildTimetable(lines, period).find((r) => r.lineId === id && r.direction === direction);
-  const previous = run ? modulo(run.phase, run.headway) : line.departureOffsetMin ?? 0;
-  const delta = value - previous;
+  const previous = run ? normalizePhase(run.phase, run.headway) : Math.round(line.departureOffsetMin ?? 0);
+  const delta = Math.round(value) - previous;
   const members = new Set(coordinationMembers(lines, line).map((l) => l.id));
   return lines.map((l) => members.has(l.id) ? { ...l, departureOffsetMin: modulo((l.departureOffsetMin ?? 0) + delta, 1440),
     ...(l.departureOffsets ? { departureOffsets: Object.fromEntries(Object.entries(l.departureOffsets).map(([p, directions]) =>
       [p, Object.fromEntries(Object.entries(directions!).map(([d, phase]) => [d, modulo(phase! + delta, 1440)]))])) } : {}) } : l);
 }
 
+/** "H:MM" → minutes after midnight. */
+const clockMinute = (time: string) => { const [h, m] = time.split(":").map(Number); return h * 60 + m; };
+const periodHours = (period: PeriodId) => PERIODS.find((p) => p.id === period)!.hours.split("–");
 export function periodStartMinute(period: PeriodId) {
-  return Number(PERIODS.find((p) => p.id === period)!.hours.split(":")[0]) * 60;
+  return clockMinute(periodHours(period)[0]);
 }
+/** HH:MM. Fractional minutes (e.g. a walk) are rounded to the nearest minute. */
 export function formatDeparture(minute: number) {
-  const seconds = Math.round(minute * 60), hours = Math.floor(seconds / 3600), mins = Math.floor(seconds / 60) % 60, secs = seconds % 60;
-  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}${secs ? `:${String(secs).padStart(2, "0")}` : ""}`;
+  const total = Math.round(minute), hours = Math.floor(total / 60), mins = modulo(total, 60);
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
 }
 /** First hour of the selected project period, at every platform of this run. */
 export function timetableDepartures(run: TimetableRun, period: PeriodId, index = 0) {
-  const result: number[] = [], phase = run.phase + run.elapsed[index];
-  if (!validHeadway(run.headway) || !Number.isFinite(phase)) throw new Error("Nieprawidłowy takt lub przesunięcie.");
-  const first = nextDeparture(0, phase, run.headway);
-  for (let i = 0; i < 16; i++) {
-    const time = first + i * run.headway;
-    if (time >= 60 - 1e-8) break;
-    result.push(periodStartMinute(period) + time);
-  }
-  return result;
+  if (!run.schedule && (!validHeadway(run.headway) || !Number.isFinite(run.phase + run.elapsed[index]))) throw new Error("Nieprawidłowy takt lub przesunięcie.");
+  return runDepartures(run, 0, 60 - 1e-8, index, 16).map((time) => periodStartMinute(period) + time);
 }
 
 export type ServiceDay = "weekday" | "weekend";
 export interface DailyTimetableRun extends TimetableRun { departures: number[]; period: PeriodId }
 export function periodEndMinute(period: PeriodId) {
-  const end = Number(PERIODS.find((p) => p.id === period)!.hours.split("–")[1].split(":")[0]) * 60;
+  const end = clockMinute(periodHours(period)[1]);
   return end <= periodStartMinute(period) ? end + 1440 : end;
 }
 
@@ -293,13 +349,22 @@ export function buildDailyTimetable(lines: TransitLine[], day: ServiceDay): Dail
   const periods = PERIODS.filter((p) => p.group === day).map((p) => p.id);
   return periods.flatMap((period) => buildTimetable(lines, period).map((run) => {
     const departures: number[] = [], start = periodStartMinute(period), end = periodEndMinute(period);
+    if (run.schedule) {
+      // Only the period's own departures: the next period lists the following ones.
+      for (const t of run.schedule) if (t >= 0 && t < end - start) {
+        if (start + t < 1440) departures.push(start + t);
+        if (end > 1440) departures.push(start + t - 1440);
+      }
+      departures.sort((a, b) => a - b);
+      return { ...run, period, departures };
+    }
     const window = lines.find((l) => l.id === run.lineId)?.serviceWindows?.[period]?.[run.direction];
     const lo = window?.[0] ?? 0, hi = window?.[1] ?? end - start;
     if (!validHeadway(run.headway) || ![run.phase, lo, hi].every(Number.isFinite) || lo < 0 || hi > 1440 || hi <= lo)
       throw new Error("Nieprawidłowy rozkład jazdy.");
-    const first = start + nextDeparture(lo, run.phase, run.headway);
+    const first = departureIndex(lo, run.phase, run.headway);
     for (let i = 0; ; i++) {
-      const t = first + i * run.headway;
+      const t = start + gridDeparture(run.phase, run.headway, first + i);
       if (t >= Math.min(end, start + hi) - 1e-8) break;
       if (i >= 361 || --budget < 0) throw new Error("Przekroczony limit odjazdów.");
       if (t < 1440) departures.push(t);

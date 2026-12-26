@@ -62,11 +62,11 @@ test("day timetable covers all periods for exactly one selected platform and day
  const route={...line("A",["s0","s1"],3),departureOffsetMin:2.5};
  const runs=buildDailyTimetable([route],"weekday");
  const first=dailyStopDepartures(runs,"A","outbound","s0"),second=dailyStopDepartures(runs,"A","outbound","s1");
- assert.equal(formatDeparture(first[0]),"04:02:30");assert.equal(formatDeparture(second[0]),"04:05:30");
- assert.ok(first.some(t=>t>=360&&t<540));assert.ok(first.some(t=>t>=1080&&t<1380));
- assert.ok(first.every(t=>t<1380));assert.deepEqual(dailyStopDepartures(runs,"A","inbound","s0"),[]);
+ assert.equal(formatDeparture(first[0]),"04:03");assert.equal(formatDeparture(second[0]),"04:06");
+ assert.ok(first.some(t=>t>=360&&t<540));assert.ok(first.some(t=>t>=1110&&t<1410));
+ assert.ok(first.every(t=>t<1410));assert.deepEqual(dailyStopDepartures(runs,"A","inbound","s0"),[]);
  const weekend=dailyStopDepartures(buildDailyTimetable([route],"weekend"),"A","outbound","s0");
- assert.equal(formatDeparture(weekend[0]),"06:02:30");
+ assert.equal(formatDeparture(weekend[0]),"04:03");
  const inactive={...route,takt:{...route.takt,wd_am:null}};
  assert.ok(dailyStopDepartures(buildDailyTimetable([inactive],"weekday"),"A","outbound","s0").every(t=>t<360||t>=540));
 });

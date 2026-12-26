@@ -72,7 +72,7 @@ for (let run = 0; run < ${runs}; run++) {
 const report = { measuredAt: new Date().toISOString(), node: process.version, cpu: cpus()[0]?.model,
   catalogVersion: NETWORK_QUALITY_CATALOG_VERSION, period, bbox: BBOX, places: NETWORK_QUALITY_PLACES.length,
   origins: NETWORK_QUALITY_PLACES.reduce((n,p) => n + p.points.length,0), vertices: network.coords.length, edges: network.edges.length,
-  lines: gtfs.lines.length, activeLines: result.activeLines, stops: gtfs.stops.length, departureSamples: 120,
+  lines: gtfs.lines.length, activeLines: result.activeLines, stops: gtfs.stops.length, departureSamples: 60,
   preparationMs: Math.round(preparationMs), calculationMs: timings.map(Math.round),
   firstCalculationIncludesGraphAndRasterPreparation: true, resultCacheUsed: false,
   scoreKm2: result.scoreKm2, complete: result.complete, totalWeight: result.totalWeight, connectedWeight: result.connectedWeight,

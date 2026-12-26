@@ -41,7 +41,7 @@ function measure(fn, count = 3) {
   for (let i = 0; i < count; i++) { const start = performance.now(); fn(); samples.push(performance.now() - start); }
   return samples.sort((a,b) => a-b)[Math.floor(count / 2)];
 }
-const output = { fixture: { vertices: coords.length, edges: edges.length, origins: places.length, departureSamples: 120 } };
+const output = { fixture: { vertices: coords.length, edges: edges.length, origins: places.length, departureSamples: 60 } };
 const after = calculateIsochrones({ ...request, origin: origins[0] });
 ${baseline ? `
 const original = before({ ...request, origin: origins[0] });

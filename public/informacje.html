@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dane, prywatność i metodologia · Transplan</title>
+<style>
+body{font:1.04rem/1.65 system-ui;color:#172d32;background:#f7f8f4;margin:0 auto;padding:3rem 6%;max-width:48rem}
+h1,h2{line-height:1.2;letter-spacing:-.03em}h2{margin-top:2rem}a{color:#006457}strong{color:#075248}
+</style>
+<main><a href="/">Transplan · Kraków</a>
+<h1>Dane, prywatność i metodologia</h1>
+<p>Transplan jest niezależnym edytorem propozycji sieci. Wyniki służą do planowania. Aktualnych informacji o kursach szukaj u organizatora transportu.</p>
+<h2>Gdzie jest projekt?</h2>
+<p>Podczas edycji lokalnej przeglądarka przechowuje projekt w localStorage oraz kopię w IndexedDB. Na wspólnym urządzeniu inni użytkownicy tego samego profilu mogą odczytać szkice. Zsynchronizowane kopie projektów wspólnych starsze niż siedem dni są sprzątane przy kolejnym uruchomieniu zapisu. W menu Plik → Odzyskaj szkic pobierzesz lub usuniesz dodatkową kopię. Wyczyszczenie danych witryny usuwa także zapis lokalny. Najpierw wyeksportuj ważne projekty.</p>
+<p><strong>Udostępnienie wysyła cały projekt na serwer.</strong> Każdy z linkiem podglądu może odczytać i pobrać sieć. Link edycji pozwala zmieniać ją przez 30 dni od wydania. Właściciel może w oknie Udostępnij wymienić lub unieważnić link edycji i usunąć projekt. Zachowaj link zarządzania poza przeglądarką. Nie umieszczaj w projekcie danych osobowych.</p>
+<p>Serwer przechowuje do pięciu ostatnich wersji. Do ochrony aktywnych sieci używa czasu ostatniego dostępu. Przy 80% zajętości dysku lub budżetu projektów wstrzymuje tworzenie linków do nowych projektów. Przy braku miejsca lub osiągnięciu limitu liczby projektów najpierw usuwa starsze wersje sieci nieużywanych od doby. Jeśli to nie wystarczy, może trwale usunąć całe projekty nieużywane od 30 dni, zaczynając od najdawniej otwieranych. Aktywny podgląd odświeża czas dostępu. Zapisz ważne projekty przyciskiem Pobierz JSON. Wygaśnięcie linku edycji pozostawia podgląd aktywny. Usunięcie projektu nie usuwa pobranych kopii ani lokalnych szkiców. W standardowej konfiguracji kopie administracyjne pozostają przez 30 dni.</p>
+<p>Jeśli ocena jakości jest dostępna, przycisk Oblicz wysyła projekt na serwer także bez udostępniania. Obliczenie może trwać po zamknięciu karty. Wynik można pobrać przez maksymalnie 15 minut po zakończeniu. Serwer przechowuje w pamięci do czterech wyników do zastąpienia lub restartu.</p>
+<h2>Źródła i połączenia</h2>
+<ul>
+<li>Przystanki i kursy pochodzą z <a href="https://gtfs.ztp.krakow.pl/">GTFS ZTP Kraków</a>. Import może pomijać rzadkie warianty. Zmiana parametrów obsługi może zastąpić dokładne odjazdy całej linii rozkładem taktowym.</li>
+<li>Mapa, drogi, chodniki i tory korzystają z danych © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap i współtwórcy, ODbL</a>. Serwer pobiera regionalne wycinki przez Overpass. Przeglądarka pobiera kafelki bezpośrednio z OSM oraz czcionki z Google Fonts i Protomaps. Dostawcy widzą adres IP, a serwer kafelków także wyświetlany obszar.</li>
+<li>Wyszukiwanie miejsca przekazuje wpisaną frazę przez serwer do geokodera, domyślnie Photon firmy komoot. Serwer przechowuje do 200 wpisów w pamięci i wykorzystuje odpowiedzi przez dobę. Awaryjne wyznaczanie trasy może przekazać współrzędne punktów z przeglądarki do Valhalla lub OSRM w domenach openstreetmap.de i project-osrm.org.</li>
+<li>Gęstość zaludnienia pochodzi z <a href="https://human-settlement.emergency.copernicus.eu/ghs_pop2023.php">GHSL, GHS-POP R2023A, Komisja Europejska, JRC</a>, rok 2025, siatka 100 m.</li>
+</ul>
+<h2>Co mierzy ocena?</h2>
+<p>Dla ważnych miejsc w Krakowie liczymy dostępność w 15, 30, 45 i 60 minut. Wynik w km² ważonych ludnością uwzględnia znaczenie miejsc, dojścia po sieci pieszej, oczekiwanie i przesiadki. Zależy od wybranej pory. Model nie mierzy tłoku ani opóźnień.</p>
+<p>W trybie porównawczym sam marsz odpowiada 0, a baza robocza 100. Indeks 105 oznacza o 5% większy zysk dostępności względem marszu niż w bazie. Porównuj tę samą porę i zestaw danych. Tryb bieżący pokazuje wynik surowy. Koszt zależy od wozokilometrów i typu pojazdu. Obiegi, liczba pojazdów i obsada wymagają osobnej analizy.</p>
+</main></html>

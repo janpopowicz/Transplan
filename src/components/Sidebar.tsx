@@ -4,6 +4,7 @@ import { useStore, linesAtStop } from "../store";
 import { coordinationEdges } from "../lib/timetable";
 import { peakTakt } from "../lib/takt";
 import { formatTakt } from "../lib/geo";
+import { isNightLine } from "../lib/serviceView";
 
 export function Sidebar() {
   const [query, setQuery] = useState("");
@@ -18,9 +19,21 @@ export function Sidebar() {
   const busesVisible = lines.some((l) => l.mode === "bus" && l.visible);
   const deleteLine = useStore((s) => s.deleteLine);
 
+  const view = useStore((s) => s.serviceView), setView = useStore((s) => s.setServiceView);
   const matching = lines.filter((l) => `${l.number} ${l.name}`.toLocaleLowerCase("pl").includes(query.trim().toLocaleLowerCase("pl")));
-  const trams = matching.filter((l) => l.mode === "tram").sort(byLineNumber);
-  const buses = matching.filter((l) => l.mode === "bus").sort(byLineNumber);
+  // Night-only lines have their own category; the map shows one network at a time.
+  const night = matching.filter(isNightLine).sort(byLineNumber);
+  const trams = matching.filter((l) => l.mode === "tram" && !isNightLine(l)).sort(byLineNumber);
+  const buses = matching.filter((l) => l.mode === "bus" && !isNightLine(l)).sort(byLineNumber);
+  const nightCount = lines.filter(isNightLine).length;
+  const nightSection = <section className="night-lines">
+    <header className="side-h">
+      <div className="category-title"><h2>Linie nocne</h2><span>{night.length}</span></div>
+      <span aria-hidden="true" />{!readOnly && <span aria-hidden="true" />}
+    </header>
+    {night.length === 0 && !query && <p className="empty-hint">Brak linii kursujących tylko w nocy.</p>}
+    <LineList items={night} allLines={lines} selectedLineId={selectedLineId} onSelect={selectLine} onToggle={toggleLineVisible} onDelete={deleteLine} />
+  </section>;
 
   return (
     <aside className="sidebar">
@@ -30,6 +43,12 @@ export function Sidebar() {
         {query && <button className="icon-btn" type="button" aria-label="Wyczyść wyszukiwanie linii" onClick={() => setQuery("")}>×</button>}
       </div>}
       {query && !matching.length && <p className="empty-hint">Brak linii pasujących do wyszukiwania.</p>}
+      <div className="service-view" role="radiogroup" aria-label="Sieć na mapie">
+        {(["day", "night"] as const).map((v) => <button key={v} type="button" role="radio" aria-checked={view === v}
+          className={view === v ? "on" : undefined} onClick={() => setView(v)}>
+          {v === "day" ? "☀ Dzień" : `☾ Noc${nightCount ? ` · ${nightCount}` : ""}`}</button>)}
+      </div>
+      {view === "night" && nightSection}
       <section>
         <header className="side-h">
           <div className="category-title"><h2>Tramwaje</h2><span>{trams.length}</span></div>
@@ -52,6 +71,7 @@ export function Sidebar() {
         {buses.length === 0 && !query && <p className="empty-hint">Brak linii — użyj narzędzia „Linia autobusowa”.</p>}
         <LineList items={buses} allLines={lines} selectedLineId={selectedLineId} onSelect={selectLine} onToggle={toggleLineVisible} onDelete={deleteLine} />
       </section>
+      {view === "day" && nightSection}
       {selectedStopId && <MiniStop stopId={selectedStopId} />}
     </aside>
   );
@@ -77,7 +97,7 @@ function LineList({ items, allLines, selectedLineId, onSelect, onToggle, onDelet
       })}
     </svg>}
     <ul className="line-list">{items.map((line) => <LineRow key={line.id} number={line.number} name={line.name}
-      color={line.color} vehicle={line.vehicle} takt={formatTakt(peakTakt(line))} visible={line.visible}
+      color={line.color} vehicle={line.vehicle} takt={isNightLine(line) ? `noc ${formatTakt(peakTakt(line))}` : `szczyt ${formatTakt(peakTakt(line))}`} visible={line.visible}
       active={line.id === selectedLineId} onSelect={() => onSelect(line.id)} onToggle={() => onToggle(line.id)}
       onDelete={() => onDelete(line.id)} coordinatedWith={pairs.flatMap(({ a, b }) => a === line.id ? [b] : b === line.id ? [a] : [])
         .map((id) => allLines.find((l) => l.id === id)!).sort(byLineNumber).map((l) => l.number).join(" · ")} />)}</ul>
@@ -119,7 +139,7 @@ function LineRow({
         <span className="line-meta">
           <strong>{name || "Bez nazwy"}</strong>
           <em>
-            {vehicle} · szczyt {takt}
+            {vehicle} · {takt}
           </em>
           {coordinatedWith && <small className="coordination-link" title={`Skoordynowana z: ${coordinatedWith}`}>↳ {coordinatedWith}</small>}
         </span>

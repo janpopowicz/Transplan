@@ -23,19 +23,21 @@ import type {
   TransitLine,
   VehicleId,
 } from "./types";
-import { fetchOsmRoads, fetchTramTracks, findOppositeStops, readOsmCache, writeOsmCache } from "./lib/overpass";
+import { loadOsmRoads, fetchTramTracks, findOppositeStops, readOsmCache, writeOsmCache } from "./lib/overpass";
 import { routeBetween } from "./lib/routing";
 import { roadGraph, tramGraph } from "./lib/tramGraph";
-import { exportProposal, loadState, saveState } from "./lib/persist";
+import { exportProposal, loadState, saveState, scheduleSaveState } from "./lib/persist";
 import { hasStopOverrides, mergeStopPositions, mergeStopCatalogue } from "./lib/stopEditing";
 import { fetchGtfsStops } from "./lib/gtfsStops";
 import { clusterStops, haversine, nearestPointOnLine, pathDistances } from "./lib/geo";
 import { automaticTravelTime, refreshAutomaticTravelTimes, wholeMinuteTimes } from "./lib/travelTime";
 import { loadGtfsTravelTimes } from "./lib/gtfsTravelTimes";
-import { parseProposal, type Proposal } from "./lib/proposal";
+import { MAX_PROPOSAL_BYTES, MAX_PROPOSAL_FILE_BYTES, parseProposal, type Proposal } from "./lib/proposal";
 import type { GtfsNetwork } from "./lib/gtfsNetwork";
 
 import { cleanCoordination, findSharedSections, shiftDeparture, periodStartMinute, periodEndMinute } from "./lib/timetable";
+import { dropEditedSchedules } from "./lib/gtfsSchedule";
+import { inView, type ServiceView } from "./lib/serviceView";
 
 interface AppState {
   access: "local" | "read" | "write";
@@ -45,6 +47,9 @@ interface AppState {
   constructionOverrides: Record<string, boolean>;
   lines: TransitLine[];
   selectedLineId: string | null;
+  selectedTrackId: string | null;
+  /** Map shows the day or the night network (UI only, not part of the project). */
+  serviceView: ServiceView;
   selectedStopId: string | null;
   drawing: DrawingState | null;
   routing: boolean;
@@ -61,7 +66,9 @@ interface AppState {
   setTool: (tool: EditorTool) => void;
   setHoverStop: (id: string | null) => void;
   selectLine: (id: string | null) => void;
+  setServiceView: (view: ServiceView) => void;
   selectStop: (id: string | null) => void;
+  selectTrack: (id: string | null) => void;
   setStopPicker: (stops: Stop[] | null) => void;
 
   startLine: (mode: Mode, number: string, name: string) => void;
@@ -109,6 +116,7 @@ interface AppState {
   exportJson: () => void;
   importJson: (file: File) => Promise<void>;
   importGtfs: (network: GtfsNetwork) => void;
+  importBaseline: (proposal: Proposal) => void;
   openProposal: (proposal: Proposal, preserveEditor?: boolean) => void;
 }
 
@@ -145,7 +153,7 @@ function persistSlice(s: AppState): void {
   // Shared sessions persist both the merge base and local edits via their checkpoint
   // worker. Compressing another full draft here would still block every edit.
   if (s.access === "write") return;
-  saveState(projectSnapshot(s));
+  scheduleSaveState(projectSnapshot(s));
 }
 
 function wayKind(t: TramTrack): "tram" | "road" {
@@ -173,11 +181,12 @@ let roadsFetch: Promise<void> | null = null;
 function pullOsmRoads(
   get: () => AppState,
   set: (partial: Partial<AppState>) => void,
+  force = false,
 ): void {
   if (get().tracks.some((t) => wayKind(t) === "road" && t.source === "osm")) return;
   if (roadsFetch) return;
   roadsFetch = (async () => {
-    const roads = await fetchOsmRoads();
+    const roads = await loadOsmRoads(force);
     const cur = get();
     const rest = cur.tracks.filter((t) => wayKind(t) !== "road" || t.source === "local");
     const tracks = applyOverrides([...rest, ...roads], cur.constructionOverrides);
@@ -290,6 +299,8 @@ export const useStore = create<AppState>((set, get) => ({
   constructionOverrides: boot?.constructionOverrides ?? {},
   lines: boot?.lines ?? [],
   selectedLineId: null,
+  selectedTrackId: null,
+  serviceView: "day",
   selectedStopId: null,
   drawing: null,
   routing: false,
@@ -369,7 +380,7 @@ export const useStore = create<AppState>((set, get) => ({
         },
       });
       persistSlice(get());
-      pullOsmRoads(get, set);
+      pullOsmRoads(get, set, force);
     } catch (e) {
       set({
         osm: {
@@ -401,10 +412,15 @@ export const useStore = create<AppState>((set, get) => ({
   setHoverStop: (id) => set({ hoverStopId: id }),
   selectLine: (id) => {
     const next = id === get().selectedLineId ? null : id;
-    set({ selectedLineId: next, drawing: null, insertSlot: null, oppositeHintIds: [],
+    // Selecting a night line shows the night network (and a day line the day one).
+    const line = get().lines.find((l) => l.id === next), view = get().serviceView;
+    set({ selectedLineId: next, selectedTrackId: null, drawing: null, insertSlot: null, oppositeHintIds: [],
+      serviceView: line && !inView(line, view) ? (view === "day" ? "night" : "day") : view,
       tool: get().tool === "draw-bus" || get().tool === "draw-tram" ? "select" : get().tool });
   },
-  selectStop: (id) => set({ selectedStopId: id, stopPicker: null }),
+  setServiceView: (serviceView) => set({ serviceView }),
+  selectStop: (id) => set({ selectedStopId: id, selectedTrackId: null, stopPicker: null }),
+  selectTrack: (id) => set({ selectedTrackId: id, selectedStopId: null, selectedLineId: null, stopPicker: null }),
   setStopPicker: (stops) => set({ stopPicker: stops }),
 
   startLine: (mode, number, name) => {
@@ -1029,7 +1045,7 @@ export const useStore = create<AppState>((set, get) => ({
     }
     const snapped = snapToTracks(coord, get().tracks);
     const last = draft.vertices[draft.vertices.length - 1];
-    if (haversine(last, snapped) < 2) return;
+    if (last[0] === snapped[0] && last[1] === snapped[1]) return;
     set({ trackDraft: { vertices: [...draft.vertices, snapped] } });
   },
   finishTrackDraft: () => {
@@ -1067,11 +1083,13 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   deleteLocalTrack: (id) => {
+    if (get().access === "read") return;
+    if (get().tracks.find((t) => t.id === id)?.source !== "local") return;
     const tracks = get().tracks.filter((t) => t.id !== id);
     const overrides = { ...get().constructionOverrides };
     delete overrides[id];
     rebuildGraph(tracks, overrides);
-    set({ tracks, constructionOverrides: overrides });
+    set({ tracks, constructionOverrides: overrides, selectedTrackId: get().selectedTrackId === id ? null : get().selectedTrackId });
     persistSlice(get());
   },
 
@@ -1092,11 +1110,27 @@ export const useStore = create<AppState>((set, get) => ({
     get().openProposal(proposal);
   },
 
+  importBaseline: (baseline) => {
+    const state = get();
+    if (state.routing || state.drawing) throw new Error("Zakończ edycję trasy przed importem sieci bazowej.");
+    // Keep saved times fixed when GTFS time estimates load or refresh.
+    const lines = baseline.lines.map((line) => ({
+      ...line,
+      segments: line.segments.map((segment) => segment.travelTimeSource === "auto" || segment.travelTimeSource === "gtfs"
+        ? { ...segment, travelTimeSource: "baseline" as const }
+        : segment),
+    }));
+    exportProposal(projectSnapshot(state));
+    get().openProposal({ ...baseline, lines });
+  },
+
   importJson: async (file) => {
-    if (file.size > 10 * 1024 * 1024) throw new Error("Plik projektu przekracza limit 10 MB.");
+    if (file.size > MAX_PROPOSAL_FILE_BYTES) throw new Error("Plik projektu przekracza limit 32 MiB.");
     const text = await file.text();
-    if (new TextEncoder().encode(text).length > 10 * 1024 * 1024) throw new Error("Plik projektu przekracza limit 10 MB.");
-    get().openProposal(parseProposal(JSON.parse(text)));
+    if (new TextEncoder().encode(text).length > MAX_PROPOSAL_FILE_BYTES) throw new Error("Plik projektu przekracza limit 32 MiB.");
+    const data = JSON.parse(text);
+    if (new TextEncoder().encode(JSON.stringify(data)).length > MAX_PROPOSAL_BYTES) throw new Error("Projekt przekracza limit 10 MiB danych.");
+    get().openProposal(parseProposal(data));
   },
 
   openProposal: (proposal, preserveEditor = false) => {
@@ -1127,13 +1161,23 @@ const editingActions = ["startLine", "addStopToDrawing", "toggleWaypointMode", "
   "updateLine", "setTakt", "setVehicle", "setSegmentTime", "resetSegmentTime", "toggleLineVisible", "setModeVisible", "deleteLine", "coordinateLines", "uncoordinateLine", "setDepartureOffset",
   "removeStopFromLine", "removeLineFromStop", "openAddStop", "confirmAddStop", "joinStopGroup", "cancelAddStop",
   "deleteLocalStop", "moveStop", "updateStop", "startTrackDraft", "appendTrackVertex", "finishTrackDraft", "cancelTrackDraft",
-  "toggleConstruction", "deleteLocalTrack", "importJson", "importGtfs"] as const;
+  "toggleConstruction", "deleteLocalTrack", "importJson", "importGtfs", "importBaseline"] as const;
 useStore.setState(Object.fromEntries(editingActions.map((name) => {
   const action = useStore.getState()[name] as (...args: never[]) => unknown;
   return [name, (...args: never[]) => { if (useStore.getState().access !== "read") return action(...args); }];
 })));
 
-function snapToTracks(coord: Coord, tracks: TramTrack[]): Coord {
+// Editing the service of a line imported with its real GTFS timetable switches
+// it to the takt model (the fitted takt, phases and windows are already there).
+useStore.subscribe((state, previous) => {
+  if (state.lines === previous.lines) return;
+  const lines = dropEditedSchedules(previous.lines, state.lines);
+  if (lines === state.lines) return;
+  useStore.setState({ lines });
+  persistSlice(useStore.getState());
+});
+
+export function snapToTracks(coord: Coord, tracks: TramTrack[]): Coord {
   let best: Coord = coord;
   let bestD = SNAP_METERS;
   for (const t of tracks) {

@@ -6,8 +6,8 @@ import {
 import type { Coord, Stop, TransitLine } from "../types";
 import type { RenderSegment } from "./interline";
 import {
-  bboxOf, clusterCentroid, clusterStops, densifyLine, haversine,
-  nearestPointOnLine, offsetLine, pathDistances,
+  applyOffset, bboxOf, clusterCentroid, clusterStops, densifyLine, haversine,
+  nearestPointOnLine, offsetBasis, pathDistances,
 } from "./geo";
 import { lineStrokeWidth } from "./lineWidth";
 
@@ -39,18 +39,24 @@ interface Stroke {
   reverse: boolean;
 }
 
-let cache: { lines: TransitLine[]; stops: Stop[] | undefined; strokes: Stroke[] } | null = null;
+let cache: {
+  lines: TransitLine[]; stops: Stop[] | undefined; strokes: Stroke[];
+  /** Zoom-independent offset directions per corridor; only the scale changes per zoom. */
+  bases: Map<Corridor, Float64Array>;
+} | null = null;
 
 /** Network topology belongs to stop groups, not to directed OSM road edges. */
 export function buildNetworkRenderSegments(
   lines: TransitLine[], stops: Stop[] | undefined, metersPerPx: number,
 ): RenderSegment[] {
   if (!cache || cache.lines !== lines || cache.stops !== stops) {
-    cache = { lines, stops, strokes: prepare(lines, stops) };
+    const strokes = prepare(lines, stops);
+    const bases = new Map<Corridor, Float64Array>();
+    for (const s of strokes) if (!bases.has(s.corridor)) bases.set(s.corridor, offsetBasis(s.corridor.geom));
+    cache = { lines, stops, strokes, bases };
   }
-  const strokes = cache.strokes;
-  const geometries = strokes.map((s) => offsetLine(s.corridor.geom,
-    s.corridor.geom.map(() => s.offset * metersPerPx)));
+  const { strokes, bases } = cache;
+  const geometries = strokes.map((s) => applyOffset(s.corridor.geom, bases.get(s.corridor)!, s.offset * metersPerPx));
 
   // The same service must meet at exactly the same point on both sides of a
   // group, even when another service joins/leaves and changes the bundle width.

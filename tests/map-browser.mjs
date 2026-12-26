@@ -49,13 +49,44 @@ try {
  });
  await send('Page.enable');await send('Runtime.enable');await send('Log.enable');await send('Network.enable');await send('Fetch.enable',{patterns:[{urlPattern:'*'}]});
  await send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__gl=[];const original=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(type,options){const webgl=type==='webgl'||type==='webgl2';const context=original.call(this,type,webgl?{...options,preserveDrawingBuffer:true}:options);if(webgl&&context&&!window.__gl.includes(context))window.__gl.push(context);return context;};`});
- await send('Page.navigate',{url:origin+'/?network='+created.id});
+ await send("Page.navigate", {url: origin + "/"});
+ for (let i=0; i<80; i++) {
+   await new Promise(resolve=>setTimeout(resolve,50));
+   if (await evaluate('document.readyState==="complete" && !!document.querySelector(".start")')) break;
+ }
+ assert.equal(await evaluate('document.querySelector(".start").pathname'), "/edytor.html");
+ await evaluate('document.fonts.ready.then(()=>true)');
+ for (const [width,height] of [[1440,1000],[390,950]]) {
+   await send("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false});
+   assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"),true);
+   if (process.env.LANDING_QA_DIR) {
+     const shot=await send("Page.captureScreenshot",{format:"png"});
+     await writeFile(join(process.env.LANDING_QA_DIR,"landing-"+width+".png"),Buffer.from(shot.data,"base64"));
+   }
+ }
+ await send("Emulation.clearDeviceMetricsOverride");
+ assert.equal(await evaluate('document.querySelector("#score-title").textContent'),"Ocena sieci");
+ assert.equal(tiles.length,0);
+ await send('Page.navigate',{url:origin+'/?network='+created.id+'#write='+created.writeToken});
  let pixels;
  for(let i=0;i<150;i++){
   await new Promise(r=>setTimeout(r,100));
   pixels=await evaluate(`(()=>{const gl=window.__gl?.find(c=>c.canvas.isConnected&&c.canvas.classList.contains('maplibregl-canvas'));if(!gl)return null;const p=new Uint8Array(gl.drawingBufferWidth*gl.drawingBufferHeight*4);const old=gl.getParameter(gl.FRAMEBUFFER_BINDING);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.readPixels(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight,gl.RGBA,gl.UNSIGNED_BYTE,p);gl.bindFramebuffer(gl.FRAMEBUFFER,old);let red=0,blue=0,green=0;for(let i=0;i<p.length;i+=4){const r=p[i],g=p[i+1],b=p[i+2];if(r>120&&r>g*1.5&&r>b*1.2)red++;if(b>100&&b>r*1.5&&b>g*1.2)blue++;if(g>65&&g>r*1.4&&g>b*.95)green++;}const rect=gl.canvas.getBoundingClientRect();return{red,blue,green,rect:{x:rect.x,y:rect.y,width:rect.width,height:rect.height,scale:1}};})()`);
   if(pixels&&pixels.red>100&&pixels.blue>100&&pixels.green>100)break;
  }
+ // Verify the worker writes a real recovery copy before releasing localStorage.
+ const recovered = await evaluate(`(async () => {
+   for (let attempt=0;attempt<50;attempt++) {
+     await new Promise(resolve=>setTimeout(resolve,100));
+     if (!(await indexedDB.databases()).some(db=>db.name==="transplan-recovery")) continue;
+     const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("transplan-recovery");r.onsuccess=()=>resolve(r.result);r.onerror=reject;});
+     const rows=await new Promise((resolve,reject)=>{const r=db.transaction("drafts").objectStore("drafts").getAll();r.onsuccess=()=>resolve(r.result);r.onerror=reject;});
+     db.close();
+     if (rows.length && !localStorage.getItem(rows[0].key)) return rows[0].key.startsWith("transplan-sync:") && JSON.parse(rows[0].stored).local.lines.length===3;
+   }
+   return false;
+ })()`);
+ assert.equal(recovered,true,"Shared checkpoint was persisted in IndexedDB");
  const screenshot=await send('Page.captureScreenshot',{format:'png',...(pixels?.rect?.width>0&&pixels?.rect?.height>0?{clip:pixels.rect}:{})});if(process.env.MAP_QA_SCREENSHOT)await writeFile(process.env.MAP_QA_SCREENSHOT,Buffer.from(screenshot.data,'base64'));
  const summary={mode:development?'development':'production',origin,tiles:tiles.length,tileReferers:[...new Set(tiles.map(t=>t.headers.Referer||t.headers.referer||''))],tileNoCacheHeaders:tiles.filter(t=>t.headers['Cache-Control']||t.headers.Pragma).length,pixels,errors};
  console.log(JSON.stringify(summary,null,2));

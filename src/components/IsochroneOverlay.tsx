@@ -97,7 +97,7 @@ export function IsochroneOverlay({ map }: { map: MapLibre }) {
     setLoading(Boolean(origin && workerRef.current));
     if (!origin) return;
     if (!workerRef.current) { setError("Nie udało się uruchomić obliczeń."); return; }
-    setProgress("Wczytuję sieć pieszą OSM. Pierwsze pobranie: do 30 sekund, kolejne obliczenia korzystają z pamięci…");
+    setProgress("Wczytuję sieć pieszą OSM. Pierwsze pobranie może potrwać kilka minut, kolejne obliczenia korzystają z pamięci…");
     const id = requestId.current;
     const timer = window.setTimeout(() => workerRef.current?.postMessage({ id, request: { origin, stops, lines, period, scenario } } satisfies IsochroneJob), 200);
     return () => window.clearTimeout(timer);
@@ -132,7 +132,7 @@ export function IsochroneOverlay({ map }: { map: MapLibre }) {
         <option value="worst">Najgorszy przypadek</option>
       </select>
     </label>
-    <p className="muted">120 momentów startu co 30 sekund, przez pierwsze 60 minut wybranej pory dnia.
+    <p className="muted">60 momentów startu co minutę, przez pierwsze 60 minut wybranej pory dnia.
       {scenario === "p90" && " P90: w 90% prób dojazd trwa co najwyżej tyle."}
       {(scenario === "best" || scenario === "worst") && " Skrajny wynik spośród próbek, osobno dla każdego miejsca."}
     </p>

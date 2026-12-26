@@ -125,17 +125,24 @@ function contract(graph: Graph, request: Omit<AccessibilityRequest, "origin">) {
     }
   }
   const transitFrom: number[] = [], transitTo: number[] = [], transitMinutes: number[] = [], headways: number[] = [], phases: number[] = [];
+  // Real timetables: a negative headway -(k + 1) selects departure list k.
+  const lists = new Map<number[], number>(), scheduleId = (list: number[]) => { if (!lists.has(list)) lists.set(list, lists.size); return lists.get(list)!; };
+  const encode = (headway: number | undefined, schedule: number[] | undefined) => schedule ? -(scheduleId(schedule) + 1) : headway ?? 0;
   for (const [from, edges] of graph.extra) for (const edge of edges) {
     if (!edge.transit) addWalking(compact[from], compact[edge.to], edge.minutes);
     else {
       transitFrom.push(compact[from]); transitTo.push(compact[edge.to]); transitMinutes.push(edge.minutes);
-      headways.push(edge.headway ?? 0); phases.push(edge.phase ?? 0);
+      headways.push(encode(edge.headway, edge.schedule)); phases.push(edge.phase ?? 0);
     }
   }
+  const boardings = graph.boardings.map((b) => ({ from: compact[b.from], to: compact[b.to], phase: b.phase, headway: encode(b.headway, b.schedule) }));
+  const scheduleOffsets = new Uint32Array(lists.size + 1), all = [...lists.keys()];
+  all.forEach((list, i) => { scheduleOffsets[i + 1] = scheduleOffsets[i] + list.length; });
+  const scheduleTimes = Float64Array.from(all.flat());
   return { compact, originals: Uint32Array.from(originals),
     walking: adjacency(originals.length, walkFrom, walkTo, walkMinutes),
     transit: adjacency(originals.length, transitFrom, transitTo, transitMinutes, headways, phases),
-    boardings: graph.boardings.map((b) => ({ ...b, from: compact[b.from], to: compact[b.to] })),
+    boardings, schedules: { offsets: scheduleOffsets, times: scheduleTimes },
     chains: { a: Uint32Array.from(chainA), b: Uint32Array.from(chainB), length: Float64Array.from(chainLength),
       flags: Uint8Array.from(chainFlags), offsets: Uint32Array.from(chainOffsets),
       nodes: Uint32Array.from(interiors), distances: Float64Array.from(distances) },
@@ -150,14 +157,14 @@ export function prepareMeanAccessibilityModel(request: Omit<AccessibilityRequest
   const input = { ...request, origin: request.network.coords[request.network.edges[0].from] };
   const graph = buildAccessibilityGraph(input, buildTimetable(request.lines, request.period), [], origins);
   const reduced = contract(graph, request), count = reduced.originals.length;
-  const model = { count, walking: reduced.walking, transit: reduced.transit, boardings: reduced.boardings,
+  const model = { count, walking: reduced.walking, transit: reduced.transit, boardings: reduced.boardings, schedules: reduced.schedules,
     geometry: { nodeCount: graph.nodeCount, originals: reduced.originals, chains: reduced.chains, trees: reduced.trees },
     starts: graph.starts.map((start) => start ? { ...start, node: reduced.compact[start.node] } : null) };
   return { graph, model };
 }
 
 export function createMeanAccessibilitySolver(model: ReturnType<typeof prepareMeanAccessibilityModel>["model"]) {
-  const kernel = createMeanRoutingKernel(model.count, model.walking, model.transit, model.boardings, model.geometry);
+  const kernel = createMeanRoutingKernel(model.count, model.walking, model.transit, model.boardings, model.geometry, model.schedules);
   return {
     calculate(index: number) {
       const start = model.starts[index];

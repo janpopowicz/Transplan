@@ -55,15 +55,26 @@ function document(value: unknown): SharedDocument {
     throw new Error("Serwer zwrócił nieprawidłowe dane sieci.");
   return { revision: data.revision, updatedAt: data.updatedAt, proposal: parseProposal(data.proposal) };
 }
+export class SyncError extends Error {
+  constructor(message: string, readonly status: number, readonly retryMs: number) { super(message); }
+}
 async function api(path: string, init?: RequestInit): Promise<unknown> {
   let response: Response;
   try { response = await fetch(path, { ...init, cache: "no-store", signal: AbortSignal.timeout(15000) }); }
   catch { throw new Error("Brak połączenia z serwerem. Synchronizacja zostanie ponowiona."); }
-  if (response.status === 404) throw new Error("Nie znaleziono udostępnionej sieci. Sprawdź link.");
-  if (response.status === 403) throw new Error("Ten link nie pozwala na zapis. Poproś o link do edycji.");
-  if (response.status === 413) throw new Error("Sieć jest za duża do udostępnienia (maks. 10 MB).");
-  if (response.status === 429) throw new Error("Zbyt wiele żądań. Odczekaj minutę i spróbuj ponownie.");
-  if (response.status === 507) throw new Error("Serwer osiągnął limit miejsca lub liczby sieci. Skontaktuj się z administratorem.");
+  if (!response.ok && response.status !== 409) {
+    const messages: Record<number, string> = {
+      403: "Brak prawa zapisu. Poproś o nowy link edycji.",
+      404: "Nie znaleziono udostępnionej sieci. Sprawdź link.",
+      413: "Sieć jest za duża do udostępnienia (maks. 10 MiB).",
+      429: "Limit żądań. Synchronizacja wznowi się automatycznie.",
+      507: "Na serwerze brakuje miejsca na kolejne projekty lub zmiany. Pobierz plik JSON i kontynuuj lokalnie.",
+    };
+    const retry = response.headers.get("Retry-After");
+    const delay = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry ?? "") - Date.now();
+    throw new SyncError(messages[response.status] ?? "Nie udało się zsynchronizować sieci.", response.status,
+      Number.isFinite(delay) ? Math.max(0, delay) : 0);
+  }
   if (response.status === 204) return null;
   let result: unknown;
   try { result = await response.json(); } catch { throw new Error("Serwer nie obsługuje udostępniania sieci."); }
@@ -78,6 +89,12 @@ export async function createNetwork(proposal: Proposal): Promise<{ access: Share
     || !NETWORK_UUID.test(result.id) || !NETWORK_UUID.test(result.writeToken)
     || (result.ownerToken !== undefined && !NETWORK_UUID.test(result.ownerToken))) throw new Error("Serwer zwrócił nieprawidłowy link.");
   return { access: { id: result.id, writeToken: result.writeToken, ...(result.ownerToken ? { ownerToken: result.ownerToken } : {}) }, document: document(result) };
+}
+export async function deleteNetwork(access: SharedAccess) {
+  if (!access.ownerToken) throw new Error("Potrzebny jest link właściciela.");
+  await api(`/api/networks/${access.id}/access`, { method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${access.ownerToken}` },
+    body: JSON.stringify({ action: "delete" }) });
 }
 export async function changeNetworkAccess(access: SharedAccess, action: "rotate" | "revoke"): Promise<SharedAccess> {
   const token = access.ownerToken ?? access.writeToken;

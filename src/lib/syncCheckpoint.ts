@@ -1,3 +1,4 @@
+import { backup } from "./recovery";
 import type { Proposal } from "./proposal";
 import type { SharedDocument } from "./sharing";
 import { serializeCheckpoint, type SyncCheckpoint } from "./syncCheckpointCodec";
@@ -9,6 +10,7 @@ export class SyncCheckpointWriter {
   private latest: SyncCheckpoint | undefined;
   private version = 0;
   private saved = 0;
+  private synced = false;
   private attempted = 0;
   private running = false;
   private disposed = false;
@@ -32,10 +34,10 @@ export class SyncCheckpointWriter {
       } catch { this.worker = null; }
     }
   }
-  schedule(base: SharedDocument, local: Proposal) {
+  schedule(base: SharedDocument, local: Proposal, synced = false) {
     if (this.disposed) return;
     if (this.latest?.base === base && this.latest.local === local) return;
-    this.latest = { base, local }; this.version++;
+    this.synced = synced; this.latest = { base, local }; this.version++;
     this.defer();
   }
   private defer() {
@@ -56,8 +58,10 @@ export class SyncCheckpointWriter {
     }, 300);
   }
   private write(stored: string, version: number) {
-    try { localStorage.setItem(this.key, stored); this.saved = version; }
-    catch { /* Keep the live draft; retry on the next edit or unload. */ }
+    let localSaved = false;
+    try { localStorage.setItem(this.key, stored); this.saved = version; localSaved = true; }
+    catch { /* Retry synchronously on pagehide. */ }
+    backup(this.key, stored, localSaved, version === this.version && this.synced);
   }
   flush() {
     clearTimeout(this.timer); this.timer = undefined;

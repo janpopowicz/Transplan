@@ -11,6 +11,10 @@ export interface AreaRasterModel {
   targets: Uint32Array;
   forward: Float64Array;
   backward: Float64Array;
+  /** Cell centres as [lon, lat] pairs, indexed like the cell ids. */
+  centers: Float64Array;
+  /** Optional relative weight per cell (mean 1 over all cells), e.g. population density. */
+  weights?: Float64Array;
 }
 
 /** Fixed, equal-area cells, deduplicated across overlapping street corridors.
@@ -27,6 +31,7 @@ export function prepareAreaRaster(xy: Coord[], edges: WalkingEdge[], project: Re
   let cellCount = 0, size = 0, capacity = 1 << 16;
   let cell = new Uint32Array(capacity), from = new Uint32Array(capacity), to = new Uint32Array(capacity);
   let forward = new Float64Array(capacity), backward = new Float64Array(capacity);
+  let centers = new Float64Array(1 << 16);
   const grow = () => {
     capacity *= 2;
     const widen = <T extends Uint32Array | Float64Array>(old: T) => { const next = new (old.constructor as new (n: number) => T)(capacity); next.set(old); return next; };
@@ -48,7 +53,12 @@ export function prepareAreaRaster(xy: Coord[], edges: WalkingEdge[], project: Re
       const ex = x - a[0] - t * dx, ey = y - a[1] - t * dy;
       if (Math.sqrt(ex * ex + ey * ey) > corridor) continue;
       const key = row * width + col;
-      if (cellIndex[key] < 0) cellIndex[key] = cellCount++;
+      if (cellIndex[key] < 0) {
+        if (cellCount * 2 === centers.length) { const next = new Float64Array(centers.length * 2); next.set(centers); centers = next; }
+        const [lon, lat] = project.toCoord([x, y]);
+        centers[cellCount * 2] = lon; centers[cellCount * 2 + 1] = lat;
+        cellIndex[key] = cellCount++;
+      }
       if (size === capacity) grow();
       cell[size] = cellIndex[key]; from[size] = edge.from; to[size] = edge.to;
       forward[size] = edge.forward ? t * edge.meters / WALK_METERS_PER_MIN : Infinity;
@@ -57,7 +67,8 @@ export function prepareAreaRaster(xy: Coord[], edges: WalkingEdge[], project: Re
   }
   const ids = cell.slice(0, size), sources = from.slice(0, size), targets = to.slice(0, size);
   const fa = forward.slice(0, size), ba = backward.slice(0, size);
-  const model: AreaRasterModel = { cellCount, resolutionMeters: step, ids, sources, targets, forward: fa, backward: ba };
+  const model: AreaRasterModel = { cellCount, resolutionMeters: step, ids, sources, targets, forward: fa, backward: ba,
+    centers: centers.slice(0, cellCount * 2) };
   return {
     cellCount,
     model,
@@ -74,10 +85,12 @@ export function rasterAreasKm2(model: AreaRasterModel, times: Float64Array, thre
     const time = Math.min(times[sources[i]] + fa[i], times[targets[i]] + ba[i]);
     if (time < values[ids[i]]) values[ids[i]] = time;
   }
-  const counts = thresholds.map(() => 0);
+  const counts = thresholds.map(() => 0), weights = model.weights;
   // Count each cell once, then accumulate disjoint bands to cumulative areas.
-  for (const value of values) {
-    for (let i = 0; i < thresholds.length; i++) if (value <= thresholds[i]) { counts[i]++; break; }
+  // A weighted cell counts as `weight` cells (weights average 1 over the raster).
+  for (let cell = 0; cell < values.length; cell++) {
+    const value = values[cell];
+    for (let i = 0; i < thresholds.length; i++) if (value <= thresholds[i]) { counts[i] += weights ? weights[cell] : 1; break; }
   }
   for (let i = 1; i < counts.length; i++) counts[i] += counts[i - 1];
   return counts.map((count) => count * step * step / 1e6);

@@ -1,5 +1,5 @@
 import type { Proposal } from "./proposal";
-import { pollNetwork, RevisionConflict, updateNetwork, type SharedAccess, type SharedDocument } from "./sharing";
+import { SyncError, pollNetwork, RevisionConflict, updateNetwork, type SharedAccess, type SharedDocument } from "./sharing";
 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 /** Proposals are immutable JSON data. Reuse unchanged geometry instead of serializing it. */
@@ -38,13 +38,13 @@ export function mergeProposals(base: Proposal, local: Proposal, remote: Proposal
   return { proposal, conflicts };
 }
 
-export interface SyncStatus { message: string; conflict: boolean; pending: boolean }
+export interface SyncStatus { message: string; conflict: boolean; paused?: boolean; pending: boolean }
 export interface SyncAdapter {
   read: () => Proposal;
   apply: (proposal: Proposal) => void;
   busy: () => boolean;
   status: (status: SyncStatus) => void;
-  checkpoint?: (base: SharedDocument, local: Proposal) => void;
+  checkpoint?: (base: SharedDocument, local: Proposal, synced: boolean) => void;
 }
 export class NetworkSync {
   private running = false;
@@ -52,7 +52,13 @@ export class NetworkSync {
   private conflict: SharedDocument | null = null;
   private comparison?: { local: Proposal; base: Proposal; pending: boolean };
   constructor(public access: SharedAccess, private base: SharedDocument, private adapter: SyncAdapter) {}
-  private report(message: string, pending = false) { this.adapter.status({ message, pending, conflict: !!this.conflict }); }
+  private paused = false;
+  private failures = 0;
+  private retryAt = 0;
+  private nextRead = 0;
+  private idleReads = 0;
+  resume() { this.paused = false; this.nextRead = 0; return this.tick(); }
+  private report(message: string, pending = false) { this.adapter.status({ message, pending, paused: this.paused, conflict: !!this.conflict }); }
   get pending() {
     if (!this.access.writeToken) return false;
     const local = this.adapter.read(), base = this.base.proposal;
@@ -60,7 +66,7 @@ export class NetworkSync {
       this.comparison = { local, base, pending: !equal(local, base) };
     return this.comparison.pending;
   }
-  checkpoint() { if (this.access.writeToken) this.adapter.checkpoint?.(this.base, this.adapter.read()); }
+  checkpoint() { if (this.access.writeToken) this.adapter.checkpoint?.(this.base, this.adapter.read(), !this.pending); }
   get document() { return this.base; }
   dispose() { this.disposed = true; this.checkpoint(); }
   private accept(remote: SharedDocument) {
@@ -84,8 +90,9 @@ export class NetworkSync {
     this.report("Synchronizuję…", this.pending);
     return this.tick();
   }
-  async tick() {
-    if (this.disposed || this.running || this.conflict) return;
+  async tick(scheduled = false) {
+    if (this.disposed || this.running || this.conflict || this.paused || Date.now() < this.retryAt) return;
+    if (scheduled && !this.pending && (document.hidden || Date.now() < this.nextRead)) return;
     if (this.adapter.busy()) { this.report("Obliczam trasę…", this.pending); return; }
     this.running = true;
     try {
@@ -94,14 +101,17 @@ export class NetworkSync {
         this.report("Zapisuję zmiany…", true);
         const saved = await updateNetwork(this.access, this.base.revision, local);
         if (this.disposed) return;
-        this.base = saved; this.checkpoint();
+        this.base = saved; this.checkpoint(); this.idleReads = 0; this.nextRead = 0;
       } else {
         const remote = await pollNetwork(this.access.id, this.base.revision);
         if (this.disposed) return;
         // Routing operations hold references to their input; retry after they finish.
         if (this.adapter.busy()) return;
+        this.idleReads = remote ? 0 : Math.min(5, this.idleReads + 1);
+        this.nextRead = Date.now() + 2000 * (1 + this.idleReads);
         if (remote && remote.revision > this.base.revision) this.accept(remote);
       }
+      this.failures = 0;
       if (!this.conflict) {
         const pending = this.pending;
         this.report(pending ? "Zmiany czekają na zapis…" : "Na bieżąco", pending);
@@ -111,7 +121,13 @@ export class NetworkSync {
       if (error instanceof RevisionConflict) {
         if (!this.adapter.busy()) this.accept(error.document);
         if (!this.conflict) this.report("Łączę zmiany…", true);
-      } else this.report(error instanceof Error ? error.message : "Błąd synchronizacji.", this.pending);
+      } else {
+        const status = error instanceof SyncError ? error.status : 0;
+        this.paused = status === 507 || (status >= 400 && status < 500 && ![408, 429].includes(status));
+        const delay = [2, 5, 15, 30, 60][Math.min(this.failures++, 4)] * 1000;
+        if (!this.paused) this.retryAt = Date.now() + Math.max(delay, error instanceof SyncError ? error.retryMs : 0);
+        this.report(error instanceof Error ? error.message : "Błąd synchronizacji.", this.pending);
+      }
     } finally { this.running = false; }
   }
 }
